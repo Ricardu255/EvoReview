@@ -312,6 +312,10 @@ The `diff` in `POST /v1/reviews` defaults to a 1 MiB maximum; a single task defa
 
 Prompt versions, evaluation samples, evolution runs, and dead-letter operations are scoped to the authenticated tenant. Rows written before tenancy existed are adopted by `EVOAGENT_DEFAULT_TENANT_ID` on the first startup with a non-`default` value, and the `schema_meta` marker records what was moved. If the target tenant already owns the same unique key (for example the same repository grant), that legacy row is left in `default`, a warning lists it, and the next startup retries it after the collision is resolved.
 
+The default batched engine runs review workers serially so they reserve tokens in a predictable order. When a review reaches `PAUSED_BUDGET`, open it in the task console to add tokens or cancel. The API accepts `POST /v1/tasks/{id}/resume` with `{"additional_tokens": 40000}` (1–1,000,000 tokens per top-up). Send `{}` to resume a failed or cancelled review without a top-up. A successful enqueue only acknowledges delivery to the queue. Check task status for completion.
+
+Each explicit resume uses a new delivery ID and keeps the original task and completed batches. New batched reviews pin the Agent Skill catalog on first execution. A later activation does not change a paused review. Keep the original on-disk packages available until the review finishes. Older checkpoints without a catalog still use the active skills.
+
 ### Data Retention
 
 Set `EVOAGENT_TASK_DATA_RETENTION_DAYS` to a positive number to periodically remove raw diff payloads, checkpoints, and collaboration messages from successful, failed, or cancelled tasks older than that window. Task rows, final reports, and trace events remain for audit.
