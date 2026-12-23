@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#fbf9f4">
   <title>EvoReview · Maison du Code</title>
   <meta name="description" content="EvoReview 多智能体代码审查、自动修复与 Skill 演进控制台">
-  <link rel="stylesheet" href="/assets/app.css?v=20261103.2">
+  <link rel="stylesheet" href="/assets/app.css?v=20261223.1">
   <link rel="stylesheet" href="/assets/login.css?v=20261103.2">
 </head>
 <body>
@@ -180,6 +180,7 @@
                   <option value="EXECUTING">执行中</option>
                   <option value="REVIEWING">汇总中</option>
                   <option value="SUCCESS">已完成</option>
+                  <option value="PAUSED_BUDGET">等待追加预算</option>
                   <option value="FAILED">失败</option>
                   <option value="CANCELLED">已取消</option>
                 </select>
@@ -201,6 +202,13 @@
                 <button class="btn-text hidden" id="create-fix">创建修复分支 →</button>
               </div>
             </div>
+            <form id="resume-budget" class="resume-budget hidden">
+              <label class="field" for="additional-tokens">
+                <span>追加 Token 数量</span>
+                <input id="additional-tokens" type="number" required min="1" max="1000000" step="1" placeholder="1 至 1,000,000">
+              </label>
+              <button class="btn-text" type="submit">追加并恢复 →</button>
+            </form>
             <div id="task-report" class="report-body">请选择一个已完成的任务。</div>
             <section class="feedback-panel hidden" id="feedback-panel" aria-labelledby="feedback-title">
               <div class="feedback-head">
@@ -410,6 +418,6 @@
 
 <div class="page-turn" id="page-turn" aria-hidden="true"></div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
-<script src="/assets/app.js?v=20261103.2"></script>
+<script src="/assets/app.js?v=20261223.1"></script>
 </body>
 </html>

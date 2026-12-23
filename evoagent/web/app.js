@@ -18,6 +18,7 @@ const stateLabels = {
   SUCCESS: "已完成",
   FAILED: "失败",
   CANCELLED: "已取消",
+  PAUSED_BUDGET: "等待追加预算",
 };
 
 let selectedTask = null;
@@ -327,7 +328,10 @@ function renderTaskReport(task) {
   if (metaNode) metaNode.textContent = meta;
 
   if (!report) {
-    return `<p class="report-summary">任务尚未生成报告。</p>
+    const summary = state === "PAUSED_BUDGET"
+      ? "本次审查预算不足，已保留进度。追加 Token 后可继续处理未完成的批次。"
+      : "任务尚未生成报告。";
+    return `<p class="report-summary">${summary}</p>
       <details class="report-details"><summary>查看原始任务数据</summary><pre>${escapeHtml(formatJson(task))}</pre></details>`;
   }
 
@@ -375,7 +379,12 @@ function renderTaskReport(task) {
     <details class="report-details"><summary>查看原始任务数据</summary><pre>${escapeHtml(formatJson(task))}</pre></details>`;
 }
 
-async function openTask(id) {
+async function openTask(id, retries = 0) {
+  selectedTask = id;
+  selectedTaskData = null;
+  $("#resume-budget").reset();
+  $("#resume-budget").classList.add("hidden");
+  $$(".report-title-actions button").forEach(button => button.classList.add("hidden"));
   show("tasks");
   $("#task-report").innerHTML = '<div class="report-empty">正在加载任务报告…</div>';
   $("#report-task-name").textContent = "任务报告";
@@ -383,16 +392,24 @@ async function openTask(id) {
   $("#feedback-panel").classList.add("hidden");
   try {
     const task = await api(`/v1/tasks/${encodeURIComponent(id)}`);
-    selectedTask = id;
+    if (id !== selectedTask) return;
     selectedTaskData = task;
     const state = String(task.state || "").toUpperCase();
     $("#task-report").innerHTML = renderTaskReport(task);
     $("#create-fix").classList.toggle("hidden", !(task.report && task.pull_request));
     const running = ["PENDING", "PLANNING", "EXECUTING", "REVIEWING"].includes(state);
-    $("#cancel-task").classList.toggle("hidden", !running);
-    $("#resume-task").classList.toggle(
-      "hidden", !["FAILED", "CANCELLED"].includes(state),
-    );
+    // The resume endpoint acknowledges enqueueing before a worker runs.
+    if (running && retries > 0) {
+      setTimeout(() => {
+        if (activeView() === "tasks" && selectedTaskData === task) openTask(id, retries - 1);
+      }, 1000);
+    }
+    const paused = state === "PAUSED_BUDGET";
+    const canResume = task.actions?.resume ?? ["FAILED", "CANCELLED", "PAUSED_BUDGET"].includes(state);
+    const canCancel = task.actions?.cancel ?? (running || paused);
+    $("#cancel-task").classList.toggle("hidden", !canCancel);
+    $("#resume-budget").classList.toggle("hidden", !paused || !canResume);
+    $("#resume-task").classList.toggle("hidden", paused || !canResume);
     $("#redeliver-comment").classList.toggle(
       "hidden", !(state === "SUCCESS" && task.report && task.input?.github_issue_url),
     );
@@ -403,6 +420,7 @@ async function openTask(id) {
       await loadTaskFeedback(id);
     }
   } catch (error) {
+    if (id !== selectedTask) return;
     $("#task-report").textContent = error.message;
     selectedTaskData = null;
   }
@@ -589,6 +607,7 @@ $("#create-fix").addEventListener("click", async () => {
 
 $("#cancel-task").addEventListener("click", async () => {
   if (!selectedTask) return;
+  const id = selectedTask;
   const button = $("#cancel-task");
   setButtonBusy(button, true, "正在取消…");
   try {
@@ -596,7 +615,7 @@ $("#cancel-task").addEventListener("click", async () => {
       method: "POST",
     });
     toast(data.cancel_requested ? "取消请求已提交" : "任务当前无法取消");
-    await openTask(selectedTask);
+    if (id === selectedTask && activeView() === "tasks") await openTask(id, 2);
     loadDashboard();
   } catch (error) {
     toast(error.message);
@@ -605,22 +624,33 @@ $("#cancel-task").addEventListener("click", async () => {
   }
 });
 
-$("#resume-task").addEventListener("click", async () => {
-  if (!selectedTask) return;
-  const button = $("#resume-task");
+async function resumeTask(button, payload) {
+  const id = selectedTask;
+  if (!id || !selectedTaskData || button.disabled) return;
   setButtonBusy(button, true, "正在恢复…");
   try {
-    const data = await api(`/v1/tasks/${encodeURIComponent(selectedTask)}/resume`, {
+    const data = await api(`/v1/tasks/${encodeURIComponent(id)}/resume`, {
       method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
     });
     toast(data.resumed ? "任务已重新入队" : "任务已恢复");
-    await openTask(selectedTask);
+    if (id === selectedTask && activeView() === "tasks") await openTask(id, 2);
     loadDashboard();
   } catch (error) {
     toast(error.message);
   } finally {
     setButtonBusy(button, false);
   }
+}
+
+$("#resume-task").addEventListener("click", event => resumeTask(event.currentTarget, {}));
+
+$("#resume-budget").addEventListener("submit", event => {
+  event.preventDefault();
+  const input = $("#additional-tokens");
+  if (!input.reportValidity()) return;
+  resumeTask($("button", event.currentTarget), { additional_tokens: input.valueAsNumber });
 });
 
 $("#redeliver-comment").addEventListener("click", async () => {
@@ -1067,7 +1097,10 @@ $("#reload-admin").addEventListener("click", loadAdmin);
 
 $("#refresh").addEventListener("click", async () => {  const view = viewFromHash(location.hash.slice(1));
   if (view === "overview") await loadDashboard();
-  else if (view === "tasks") await loadTasks();
+  else if (view === "tasks") {
+    if (selectedTask && !selectedTaskData?.report) await openTask(selectedTask);
+    else await loadTasks();
+  }
   else if (view === "skills") await loadSkills();
   else if (view === "evolution") await loadFailures();
   else if (view === "admin") await loadAdmin();

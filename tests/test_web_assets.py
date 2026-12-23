@@ -29,6 +29,17 @@ class WebAssetTests(unittest.TestCase):
         self.assertIn("$(\"#resume-task\").addEventListener", source)
         self.assertIn("$(\"#redeliver-comment\").addEventListener", source)
 
+    def test_budget_pause_has_a_separate_top_up_form(self):
+        html = (WEB / "index.html").read_text(encoding="utf-8")
+        source = (WEB / "app.js").read_text(encoding="utf-8")
+        self.assertIn('value="PAUSED_BUDGET"', html)
+        self.assertIn('id="resume-budget"', html)
+        self.assertIn('id="additional-tokens"', html)
+        self.assertIn('min="1" max="1000000" step="1"', html)
+        self.assertIn('$("#resume-budget").addEventListener("submit"', source)
+        self.assertIn("additional_tokens: input.valueAsNumber", source)
+        self.assertIn("task.actions?.resume", source)
+
     def test_task_filters_are_wired(self):
         html = (WEB / "index.html").read_text(encoding="utf-8")
         source = (WEB / "app.js").read_text(encoding="utf-8")
