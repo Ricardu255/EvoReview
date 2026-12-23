@@ -47,7 +47,7 @@ class SkillStorePort(Protocol):
         ...
 
     def list_skill_artifact_versions(
-        self, skill_name: str, tenant_id: str = "default",
+        self, skill_name: str, tenant_id: str = "default", *, version: Optional[int] = None,
     ) -> list:
         ...
 

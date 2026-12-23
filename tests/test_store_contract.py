@@ -449,6 +449,9 @@ class StoreContract:
             self.store.get_active_skill_artifact(name, tenant_id="other")
         )
         self.assertEqual(1, len(self.store.list_active_skill_artifacts("default")))
+        prior = self.store.list_skill_artifact_versions(name, version=1)
+        self.assertEqual([{"rules": ["a"]}], [row["artifact"] for row in prior])
+        self.assertEqual([], self.store.list_skill_artifact_versions(name, "other", version=1))
 
         self.assertFalse(self.store.activate_skill_artifact(name, 2))
         self.store.save_skill_evolution_run({

@@ -72,13 +72,15 @@ class SkillStoreMixin:
         return [self._decode_skill_artifact(row) for row in rows]
 
     def list_skill_artifact_versions(
-        self, skill_name: str, tenant_id: str = "default",
+        self, skill_name: str, tenant_id: str = "default", *, version: Optional[int] = None,
     ) -> list:
+        query = "SELECT * FROM skill_artifact_versions WHERE tenant_id=? AND skill_name=?"
+        params = [tenant_id, skill_name]
+        if version is not None:
+            query += " AND version=?"
+            params.append(version)
         with self._connect() as conn:
-            rows = conn.execute(self._sql(
-                "SELECT * FROM skill_artifact_versions WHERE tenant_id=? AND skill_name=? "
-                "ORDER BY version DESC"
-            ), (tenant_id, skill_name)).fetchall()
+            rows = conn.execute(self._sql(query + " ORDER BY version DESC"), params).fetchall()
         return [self._decode_skill_artifact(row) for row in rows]
 
     def activate_skill_artifact(

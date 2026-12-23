@@ -17,7 +17,7 @@ from .app.quotas import TenantQuotaService
 from .app.reviews import ReviewsApplicationService
 from .app.skills import SkillApplicationService
 from .bootstrap import (
-    active_agent_skills, build_agentic_reviewer, build_container,
+    active_agent_skills, pinned_agent_skills, build_agentic_reviewer, build_container,
     build_llm_reviewer,
 )
 from .config import Settings
@@ -154,14 +154,19 @@ class ReviewService:
         context = self.context_manager
         task_input = task.get("input") or {}
         prompt_version = task_input.get("prompt_version")
+        tenant_id = task.get("tenant_id") or self.settings.default_tenant_id
+        catalog = self._active_agent_skills(tenant_id)
         return {
             "provider": getattr(client, "provider", None),
             "model": getattr(client, "model", None),
             "base_url": getattr(client, "base_url", None),
             "prompt_version": prompt_version,
-            "tenant_id": (
-                task.get("tenant_id") or self.settings.default_tenant_id
-            ),
+            "tenant_id": tenant_id,
+            "agent_skills": {
+                skill.name: {"source": skill.source, "version": skill.version,
+                             "digest": skill.content_sha256}
+                for skill in catalog
+            },
             "task_budget": self.settings.review_task_token_budget,
             "context": {
                 key: getattr(context, key) for key in (
@@ -177,9 +182,10 @@ class ReviewService:
                 self.settings.agent_token_budget // 5,
                 1600,
             )),
-            "skill_versions": (
-                {"llm-review": prompt_version} if prompt_version else {}
-            ),
+            "skill_versions": {
+                **{skill.name: skill.version for skill in catalog},
+                **({"llm-review": prompt_version} if prompt_version else {}),
+            },
         }
 
     def _batch_reviewer_factory(self, scoped_store, snapshot):
@@ -194,7 +200,9 @@ class ReviewService:
         context = ContextManager(**snapshot["context"])
         reviewer = build_agentic_reviewer(
             self.settings, self.store, client, self.registry, self.memory,
-            context, self._active_agent_skills,
+            context, lambda tenant: pinned_agent_skills(
+                self.store, self.registry, tenant, snapshot.get("agent_skills"),
+            ),
             snapshot.get("tenant_id"), snapshot.get("prompt_version"),
         )
         # Version lookups above intentionally use the parent store; engine

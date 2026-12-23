@@ -124,6 +124,31 @@ def active_agent_skills(
     return [values[name] for name in sorted(values)]
 
 
+def pinned_agent_skills(store, registry, tenant_id, pins):
+    """Resolve the original catalog without copying package bodies into checkpoints."""
+    if pins is None:  # Pre-existing checkpoints did not capture a catalog.
+        return active_agent_skills(store, registry, tenant_id)
+    disk = {skill.name: skill for skill in registry.agent_skills()}
+    versions = {}
+    if any(pin["source"] == "evolved-db" for pin in pins.values()):
+        versions = {row["skill_name"]: row for row in store.list_active_skill_artifacts(tenant_id)}
+    result = []
+    for name, pin in sorted(pins.items()):
+        skill = disk.get(name)
+        if pin["source"] == "evolved-db":
+            row = versions.get(name)
+            if not row or str(row["version"]) != pin["version"]:
+                matches = store.list_skill_artifact_versions(name, tenant_id, version=int(pin["version"]))
+                row = matches[0] if matches else None
+            if not row:
+                raise ValueError(f"Pinned Agent Skill {name} is unavailable")
+            skill = AgentSkill.from_artifact(validate_artifact(row["artifact"], name), pin["version"])
+        if not skill or skill.content_sha256 != pin["digest"]:
+            raise ValueError(f"Restore the original Agent Skill {name} before resuming")
+        result.append(skill)
+    return result
+
+
 def build_agentic_reviewer(
     settings: Settings,
     store: StoreProtocol,

@@ -167,6 +167,61 @@ class BatchedServiceTests(unittest.TestCase):
                 queue._deliver(resumed)
                 handler.assert_not_called()
 
+    def test_resume_uses_original_skill_even_after_activation(self):
+        service = self.create_service(review_task_token_budget=1)
+        name = "review-guidance"
+
+        def publish(text, tenant="default"):
+            content = f"---\nname: {name}\ndescription: test review\n---\n{text}"
+            service.store.save_skill_artifact(
+                name, {"name": name, "files": {"SKILL.md": content}}, 0.9, True, tenant,
+            )
+
+        publish("ORIGINAL")
+        publish("OTHER", "other-tenant")
+        task_id = service.create_review("org/repo", DIFF, enabled_skills=[name])["task_id"]
+        self.assertEqual("PAUSED_BUDGET", service.store.get(task_id)["state"])
+        publish("UPDATED")
+        seen = []
+        client = service.chat_client
+        complete = client.complete_json
+
+        def record(role, system, user, *args, **kwargs):
+            task = json.loads(json.loads(user)["task"])
+            seen.extend(s["instructions"] for s in task.get("active_agent_skills", [])
+                        if s["name"] == name)
+            return complete(role, system, user, *args, **kwargs)
+
+        with patch.object(client, "complete_json", side_effect=record), patch.object(
+            service.queue, "_submit_delivery", side_effect=service.queue._deliver,
+        ):
+            service.resume_task(task_id, "default", 40000)
+        self.assertEqual("SUCCESS", service.store.get(task_id)["state"])
+        self.assertEqual({"ORIGINAL"}, set(seen))
+        self.assertEqual("UPDATED", next(s.instructions for s in service._active_agent_skills(
+            "default") if s.name == name))
+
+    def test_pinned_disk_catalog_is_stable_and_detects_missing_skills(self):
+        service = self.create_service()
+        task_id = service._create_task("org/repo", DIFF, 1, "test", "default")
+        snapshot = service._batch_snapshot(service.store.get(task_id))
+        pins = snapshot["agent_skills"]
+        self.assertTrue(pins)
+        name = next(iter(pins))
+        content = f"---\nname: {name}\ndescription: test\n---\nNew version"
+        service.store.save_skill_artifact(
+            name, {"name": name, "files": {"SKILL.md": content}}, 0.9, True,
+        )
+        provider = service._batch_reviewer_factory(service.store, snapshot).skill_provider
+        catalog = {skill.name: skill for skill in provider("default")}
+        self.assertEqual(pins[name]["digest"], catalog[name].content_sha256)
+        with patch.object(service.registry, "agent_skills", return_value=[]):
+            with self.assertRaisesRegex(ValueError, "Restore the original Agent Skill"):
+                provider("default")
+        del snapshot["agent_skills"]
+        legacy = service._batch_reviewer_factory(service.store, snapshot).skill_provider
+        self.assertEqual("New version", next(s.instructions for s in legacy("default") if s.name == name))
+
     def test_invalid_action_is_corrected_once_without_changing_coverage(self):
         service = self.create_service()
         corrections = []
