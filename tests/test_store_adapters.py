@@ -77,7 +77,7 @@ class StoreAdapterStructureTests(unittest.TestCase):
             "__init__.py", "auth.py", "failures.py", "installations.py",
             "github_delivery.py", "memory.py", "migrations.py", "prompt.py",
             "quotas.py", "retention.py", "rows.py", "setup_state.py",
-            "skills.py", "sql.py", "webhook.py",
+            "skills.py", "sql.py", "tasks.py", "webhook.py",
         }
         self.assertEqual(
             expected,

@@ -262,7 +262,8 @@ class ReviewService:
                         "github_issue_url": task_input.get("github_issue_url", ""),
                         "installation_id": task_input.get("installation_id"),
                         "tenant_id": task.get("tenant_id") or "default",
-                    }, message_id=task_id)
+                        "resume_id": task_input.get("resume_id"),
+                    }, message_id=task_input.get("resume_id") or task_id)
                 except Exception:
                     logger.exception("failed to resubmit interrupted task %s", task_id)
 

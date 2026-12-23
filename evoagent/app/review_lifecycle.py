@@ -216,7 +216,7 @@ class ReviewLifecycleService:
             raise ValueError(
                 "only failed, cancelled or budget-paused tasks can be resumed"
             )
-        additional = additional_tokens or 0
+        additional = additional_tokens
         if type(additional) is not int or not 0 <= additional <= 1000000:
             raise ValueError("additional_tokens must be an integer between 0 and 1000000")
         if task["state"] == TaskState.PAUSED_BUDGET.value and not additional:
@@ -228,26 +228,26 @@ class ReviewLifecycleService:
             raise ValueError("task payload is no longer available")
         if self.quota is not None:
             self.quota.reserve_review(task.get("tenant_id", "default"))
-        if not self.store.prepare_resume(task_id, task.get("tenant_id", "default")):
+        # Checkpoints belong to the task. Each explicit resume is a distinct
+        # delivery, while automatic retries keep the same message ID.
+        task_input = task.get("input") or {}
+        resume_id = uuid.uuid4().hex
+        if not self.store.prepare_resume(
+            task_id, task.get("tenant_id", "default"), expected_state=task["state"],
+            previous_id=task_input.get("resume_id", ""), resume_id=resume_id,
+            additional_tokens=additional,
+        ):
             raise ValueError("task state changed; resume was not applied")
-        if additional:
-            # Written only after the state transition succeeds so a retry
-            # cannot double-apply the same top-up.
-            total = int((task.get("input") or {}).get("additional_budget_tokens", 0) or 0)
-            self.store.update_task_input(
-                task_id, {"additional_budget_tokens": total + additional},
-            )
         try:
-            task_input = task.get("input") or {}
             self.queue.submit({
-                "task_id": task_id, "repository": task["repository"],
+                "task_id": task_id, "repository": task["repository"], "resume_id": resume_id,
                 "pull_request": task.get("pull_request"),
                 "github_issue_url": task_input.get("github_issue_url", ""),
                 "head_sha": task_input.get("head_sha", ""),
                 "installation_id": task_input.get("installation_id"),
                 "diff_url": task_input.get("diff_url", ""),
                 "tenant_id": task.get("tenant_id", "default"),
-            }, message_id=task_id)
+            }, message_id=resume_id)
         except Exception as exc:
             step = max([int(item["step"]) for item in task.get("trace", [])] or [0]) + 1
             self.store.fail(task_id, str(exc), TraceEvent(

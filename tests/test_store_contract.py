@@ -286,6 +286,48 @@ class StoreContract:
         self.assertFalse(self.store.is_cancelled(task))
         self.assertEqual("PENDING", self.store.get(task, "a")["state"])
 
+    def test_cancelling_paused_task_is_immediate_and_tenant_scoped(self):
+        task = "paused-" + _uid()
+        self.store.create(task, "org/a", 1, {}, "a")
+        self.store.transition(task, _trace(1, TaskState.PAUSED_BUDGET))
+        self.assertFalse(self.store.request_cancel(task, "b"))
+        self.assertEqual("PAUSED_BUDGET", self.store.get(task)["state"])
+        self.assertTrue(self.store.request_cancel(task, "a"))
+        self.assertTrue(self.store.request_cancel(task, "a"))
+        record = self.store.get(task)
+        self.assertEqual("CANCELLED", record["state"])
+        self.assertTrue(record["cancel_requested"])
+        self.assertEqual(["PAUSED_BUDGET", "CANCELLED"], [e["state"] for e in record["trace"]])
+        self.assertFalse(self.store.prepare_resume(task, "a", expected_state="PAUSED_BUDGET"))
+        self.assertTrue(self.store.prepare_resume(task, "a", expected_state="CANCELLED"))
+        self.assertFalse(self.store.is_cancelled(task))
+
+    def test_stale_resume_cannot_charge_a_second_top_up(self):
+        task = "grant-" + _uid()
+        self.store.create(task, "org/a", 1, {"source": "test"}, "a")
+        for step in (1, 2):
+            self.store.transition(task, _trace(step, TaskState.PAUSED_BUDGET))
+            applied = self.store.prepare_resume(
+                task, "a", expected_state="PAUSED_BUDGET", previous_id="",
+                resume_id=str(step), additional_tokens=200,
+            )
+            self.assertEqual(step == 1, applied)
+        record = self.store.get(task)
+        self.assertEqual("PAUSED_BUDGET", record["state"])
+        self.assertEqual("test", record["input"]["source"])
+        self.assertEqual("1", record["input"]["resume_id"])
+        self.assertEqual(200, record["input"]["additional_budget_tokens"])
+
+    def test_cancellation_just_before_pause_wins(self):
+        task = "race-" + _uid()
+        self.store.create(task, "org/a", 1, {}, "a")
+        self.store.transition(task, _trace(1, TaskState.EXECUTING))
+        self.store.request_cancel(task, "a")
+        self.store.transition(task, _trace(2, TaskState.PAUSED_BUDGET))
+        record = self.store.get(task)
+        self.assertEqual("CANCELLED", record["state"])
+        self.assertEqual("CANCELLED", record["trace"][-1]["state"])
+
     def test_checkpoints_and_task_payload(self):
         run = _uid()
         self.store.create("t1-%s" % run, "demo/api", None, {})

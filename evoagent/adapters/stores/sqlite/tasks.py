@@ -4,9 +4,10 @@ from typing import Any, Dict, Optional
 
 from ....domain.models import ReviewReport, TaskState, TraceEvent
 from ....time_utils import utc_now
+from ..shared.tasks import TaskLifecycleMixin
 
 
-class SqliteTaskStoreMixin:
+class SqliteTaskStoreMixin(TaskLifecycleMixin):
     def create(
         self, task_id: str, repository: str, pull_request: Optional[int],
         payload: Dict[str, Any], tenant_id: str = "default",
@@ -19,17 +20,6 @@ class SqliteTaskStoreMixin:
                 "VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, 0)",
                 (task_id, TaskState.PENDING.value, repository, pull_request,
                  json.dumps(payload), now, now, tenant_id),
-            )
-
-    def transition(self, task_id: str, event: TraceEvent) -> None:
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                "UPDATE tasks SET state = ?, updated_at = ? WHERE id = ?",
-                (event.state.value, event.created_at, task_id),
-            )
-            conn.execute(
-                "INSERT INTO trace_events(task_id, step, state, message, created_at) VALUES (?, ?, ?, ?, ?)",
-                (task_id, event.step, event.state.value, event.message, event.created_at),
             )
 
     def succeed(self, task_id: str, report: ReviewReport, event: TraceEvent) -> None:
@@ -171,31 +161,10 @@ class SqliteTaskStoreMixin:
             ).fetchone()
         return str(row["diff"]) if row else None
 
-    def request_cancel(self, task_id: str, tenant_id: Optional[str] = None) -> bool:
-        query = "UPDATE tasks SET cancel_requested=1,updated_at=? WHERE id=?"
-        params = [utc_now(), task_id]
-        if tenant_id is not None:
-            query += " AND tenant_id=?"
-            params.append(tenant_id)
-        with self._lock, self._connect() as conn:
-            cursor = conn.execute(query, params)
-            return cursor.rowcount > 0
-
     def is_cancelled(self, task_id: str) -> bool:
         with self._connect() as conn:
             row = conn.execute("SELECT cancel_requested FROM tasks WHERE id=?", (task_id,)).fetchone()
         return bool(row and row["cancel_requested"])
-
-    def prepare_resume(self, task_id: str, tenant_id: str) -> bool:
-        with self._lock, self._connect() as conn:
-            cursor = conn.execute(
-                "UPDATE tasks SET cancel_requested=0,state=?,error=NULL,updated_at=? "
-                "WHERE id=? AND tenant_id=? AND state IN (?,?,?)",
-                (TaskState.PENDING.value, utc_now(), task_id, tenant_id,
-                 TaskState.FAILED.value, TaskState.CANCELLED.value,
-                 TaskState.PAUSED_BUDGET.value),
-            )
-            return cursor.rowcount == 1
 
     def interrupted_tasks(self) -> list:
         """Batched-engine tasks stuck in a non-terminal state after a restart.

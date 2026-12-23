@@ -47,7 +47,10 @@ class TaskStorePort(ReviewStore, Protocol):
     def is_cancelled(self, task_id: str) -> bool:
         ...
 
-    def prepare_resume(self, task_id: str, tenant_id: str) -> bool:
+    def prepare_resume(
+        self, task_id: str, tenant_id: str, *, expected_state: Optional[str] = None,
+        previous_id: str = "", resume_id: str = "", additional_tokens: int = 0,
+    ) -> bool:
         ...
 
     def cancel(self, task_id: str, event: TraceEvent) -> None:

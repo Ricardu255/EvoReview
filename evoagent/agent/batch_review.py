@@ -339,8 +339,6 @@ class BatchReview:
                 return None
             self._save(task_id, "review-v2-current", {"id": current, "status": "paused"})
             self.store.transition(task_id, self._event(task, TaskState.PAUSED_BUDGET, str(exc)))
-            if self.store.is_cancelled(task_id):
-                self.store.cancel(task_id, self._event(task, TaskState.CANCELLED, "Review cancelled"))
             return None
         except RuntimeCancelled as exc:
             self._save(task_id, "review-v2-current", {"id": current, "status": "cancelled"})
@@ -461,7 +459,10 @@ class BatchReview:
             return task
         saved = self.store.load_checkpoints(task["id"])
         plan, done, meter = checkpoint(saved, PLAN), self._completed(saved), checkpoint(saved, METER)
-        coverage = self.coverage(done, plan, checkpoint(saved, "review-v2-current"))
+        current = checkpoint(saved, "review-v2-current")
+        if task["state"] == "CANCELLED" and current.get("status") == "paused":
+            current = {**current, "status": "cancelled"}
+        coverage = self.coverage(done, plan, current)
         for batch in coverage["batches"]:
             active = checkpoint(saved, f"review-v2-batch-{batch['id']}:agentic-lead-session")
             batch["phase"] = (active.get("session") or {}).get("phase")
@@ -473,9 +474,11 @@ class BatchReview:
         }, budget={"limit": snapshot.get("task_budget", self.budget) + int(task["input"].get("additional_budget_tokens", 0)), **meter},
             actions={
                 "accept": may_review and state == "SUCCESS" and coverage["complete"] and coverage["total"] > 0 and not confirmation,
-                "resume": may_review and state in {"FAILED", "PAUSED_BUDGET"} and not task["cancel_requested"],
-                "cancel": may_review and state in {"PENDING", "PLANNING", "EXECUTING", "REVIEWING", "PAUSED_BUDGET"}
-                          and not task["cancel_requested"],
+                "resume": may_review and state in {"FAILED", "CANCELLED", "PAUSED_BUDGET"},
+                "cancel": may_review and (state == "PAUSED_BUDGET" or (
+                    state in {"PENDING", "PLANNING", "EXECUTING", "REVIEWING"}
+                    and not task["cancel_requested"]
+                )),
             })
         if task["report"] is not None:
             task["report_revision"] = report_revision(task["report"])

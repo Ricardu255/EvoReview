@@ -26,6 +26,8 @@ def mark_dead_letter(
     task_id = payload.get("task_id", "")
     tenant_id = payload.get("tenant_id", "default")
     task = store.get(task_id, tenant_id) if task_id else None
+    if task and (task.get("input") or {}).get("resume_id") != payload.get("resume_id"):
+        return
     if task and task.get("state") not in {
         TaskState.SUCCESS.value, TaskState.FAILED.value,
         TaskState.CANCELLED.value, TaskState.PAUSED_BUDGET.value,
@@ -201,6 +203,9 @@ class ReviewExecutionService:
             raise PermanentTaskError(
                 "queue payload does not match the task's tenant and repository"
             )
+        # A delayed retry from an earlier delivery must not run a newer resume.
+        if (task.get("input") or {}).get("resume_id") != payload.get("resume_id"):
+            return
         diff = self.store.get_task_payload(task_id)
         if diff is None and (
             payload.get("diff_url") or payload.get("pull_request") is not None

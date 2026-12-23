@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from dataclasses import replace
+from unittest.mock import patch
 
 from agentic_fake import FakeAgenticClient, enable_agentic_service
 from evoagent.agent.batch_review import BatchReview, ReviewConflict
@@ -127,6 +128,44 @@ class BatchedServiceTests(unittest.TestCase):
         self.assertEqual("reviewer", accepted["actor"])
         with self.assertRaisesRegex(ValueError, "task not found"):
             service.accept_review(task_id, detail["report_revision"], "other", "second")
+
+    def test_explicit_resumes_survive_queue_deduplication(self):
+        service = self.create_service(review_task_token_budget=1)
+        queue = service.queue
+        # Drive real deliveries synchronously to avoid timing-dependent waits.
+        with patch.object(queue, "_submit_delivery", side_effect=queue._deliver):
+            task_id = service.enqueue_review("org/repo", DIFF)["task_id"]
+            self.assertEqual("PAUSED_BUDGET", service.store.get(task_id)["state"])
+            service.resume_task(task_id, "default", 1)
+            self.assertEqual("PAUSED_BUDGET", service.store.get(task_id)["state"])
+            service.resume_task(task_id, "default", 40000)
+            task = service.store.get(task_id)
+            self.assertEqual("SUCCESS", task["state"])
+            self.assertEqual(40001, task["input"]["additional_budget_tokens"])
+            self.assertTrue(task["report"]["execution"]["coverage"]["complete"])
+
+    def test_cancel_and_resume_paused_task_ignores_old_deliveries(self):
+        service = self.create_service(review_task_token_budget=1)
+        queue = service.queue
+        pending = []
+        with patch.object(queue, "_submit_delivery", side_effect=pending.append):
+            task_id = service.enqueue_review("org/repo", DIFF)["task_id"]
+            first = pending.pop()
+            queue._deliver(first)
+            self.assertTrue(service.cancel_task(task_id, "default"))
+            cancelled = service.review_details(task_id)
+            self.assertEqual("CANCELLED", cancelled["state"])
+            self.assertTrue(cancelled["actions"]["resume"])
+            service.resume_task(task_id, "default", 40000)
+            resumed = pending.pop()
+            # Simulate an old delivery arriving after the deduplication TTL.
+            service._process_queued(first["payload"])
+            self.assertEqual("PENDING", service.store.get(task_id)["state"])
+            queue._deliver(resumed)
+            self.assertEqual("SUCCESS", service.store.get(task_id)["state"])
+            with patch.object(queue, "handler") as handler:
+                queue._deliver(resumed)
+                handler.assert_not_called()
 
     def test_invalid_action_is_corrected_once_without_changing_coverage(self):
         service = self.create_service()
