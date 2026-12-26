@@ -286,9 +286,10 @@ class TaskQueue:
             self._submit_delivery(envelope)
 
     def _redis_worker(self) -> None:
+        reclaim_cursor = "0-0"
         while not self._stop.is_set():
             try:
-                self._reclaim_stale()
+                reclaim_cursor = self._reclaim_stale(reclaim_cursor)
                 messages = self._redis.xreadgroup(
                     self.GROUP, self.consumer, {self.STREAM: ">"}, count=1, block=1000
                 )
@@ -339,12 +340,16 @@ class TaskQueue:
         except Exception:
             logger.debug("stream trim skipped", exc_info=True)
 
-    def _reclaim_stale(self) -> None:
+    def _reclaim_stale(self, cursor: str = "0-0") -> str:
+        """Scan one page per poll so new deliveries still get a turn."""
         try:
             result = self._redis.xautoclaim(
                 self.STREAM, self.GROUP, self.consumer,
-                min_idle_time=int(self.lease_seconds * 1000), start_id="0-0", count=1,
+                min_idle_time=int(self.lease_seconds * 1000), start_id=cursor, count=1,
             )
+            # An empty page can have a continuation when earlier leases are live.
+            # Redis returns 0-0 at the end, starting the next sweep from the head.
+            cursor = result[0]
             entries = result[1] if len(result) > 1 else []
             for redis_id, fields in entries:
                 try:
@@ -360,8 +365,10 @@ class TaskQueue:
                 self._redis.xack(self.STREAM, self.GROUP, redis_id)
                 self._maybe_trim()
         except Exception:
-            # Redis versions without XAUTOCLAIM still process new entries.
-            return
+            # A failed delivery stays pending. Keep polling for new work even
+            # when the Redis server does not support XAUTOCLAIM.
+            logger.debug("pending delivery reclaim failed", exc_info=True)
+        return cursor
 
     def _dead_letter(self, envelope: Dict[str, Any], error: str) -> None:
         item = {**envelope, "error": error[:2000], "failed_at": time.time()}

@@ -485,6 +485,26 @@ class RedisWorkerTests(QueueTestCase):
         queue._maybe_trim()
         self.assertEqual([], redis.trimmed)
 
+    def test_worker_advances_empty_reclaim_pages_and_reads_new_messages_between_them(self):
+        redis = _RedisDouble()
+        queue = self.redis_queue(redis)
+        events = []
+
+        def claim(*args, **kwargs):
+            events.append(kwargs["start_id"])
+            return ("11-0" if len(events) == 1 else "0-0", [], [])
+
+        def read(*args, **kwargs):
+            events.append("read")
+            if len(events) >= 6:
+                queue._stop.set()
+            return []
+
+        redis.xautoclaim = claim
+        redis.xreadgroup = read
+        queue._redis_worker()
+        self.assertEqual(["0-0", "read", "11-0", "read", "0-0", "read"], events)
+
     def test_reclaim_invalid_envelope_is_dead_lettered_and_acked(self):
         redis = _RedisDouble()
         redis.xautoclaim = lambda *args, **kwargs: (
