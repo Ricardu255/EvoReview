@@ -214,6 +214,39 @@ class RedisDeliveryIntegrationTests(unittest.TestCase):
             client.delete(stream, dlq)
             client.close()
 
+    def test_worker_reclaims_orphan_behind_two_pages_of_live_leases(self):
+        import redis as redis_module
+
+        suffix = uuid.uuid4().hex
+
+        class ReclaimQueue(TaskQueue):
+            STREAM = "evoagent:test:stream:" + suffix
+            GROUP = "test-workers:" + suffix
+            DLQ = "evoagent:test:dlq:" + suffix
+
+        client = redis_module.Redis.from_url(redis_url(), decode_responses=True)
+        self.addCleanup(client.close)
+        stream, group = ReclaimQueue.STREAM, ReclaimQueue.GROUP
+        self.addCleanup(client.delete, stream, ReclaimQueue.DLQ)
+        client.xgroup_create(stream, group, id="0", mkstream=True)
+        ids = [
+            client.xadd(stream, {"envelope": json.dumps(envelope(f"{suffix}:{i}"))})
+            for i in range(21)
+        ]
+        client.xreadgroup(group, "active", {stream: ">"}, count=len(ids))
+        client.xclaim(stream, group, "lost", 0, [ids[-1]], idle=120000, justid=True)
+        delivered = []
+        queue = ReclaimQueue(
+            lambda payload: delivered.append(payload["task_id"]),
+            workers=1, redis_url=redis_url(), lease_seconds=60,
+        )
+        self.addCleanup(queue.close, timeout=5)
+        self.assertTrue(wait_until(lambda: client.xpending(stream, group)["pending"] == 20))
+        self.assertEqual([f"{suffix}:20"], delivered)
+        pending = client.xpending_range(stream, group, "-", "+", 21)
+        self.assertEqual(ids[:-1], [row["message_id"] for row in pending])
+        self.assertTrue(all(row["consumer"] == "active" for row in pending))
+
     def test_dead_letters_are_tenant_filtered_and_limited(self):
         queue, suffix = isolated_queue(self, lambda payload: None)
         queue._dead_letter(envelope("tenant-a:" + suffix, tenant="a"), "a-error")
