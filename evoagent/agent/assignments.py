@@ -5,7 +5,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from .bounded_role import BoundedRole
 from ..prompts import RELIABILITY_PROMPT, SECURITY_PROMPT
-from .runtime import ToolRegistry
+from .runtime import RuntimeBudgetExceeded, RuntimeCancelled, ToolRegistry
+from ..errors import ExecutionOwnershipLost
 from .findings import _parse_findings
 from ..domain.finding_identity import (
     extract_declared_rule_ids, worker_rule_catalog,
@@ -147,11 +148,30 @@ class AssignmentRunner(RuntimeBackref):
                         for waiting in futures:
                             waiting.cancel()
                         continue
+                    if revision_round == 0:
+                        if isinstance(exc, (RuntimeCancelled, ExecutionOwnershipLost)):
+                            raise
+                        # Drain parallel workers and checkpoint their findings before
+                        # failing the node. Provider messages may contain private input.
+                        error = "Initial %s worker failed (%s)" % (
+                            assignment["worker"], type(exc).__name__,
+                        )
+                        # A concurrent transient error must not trigger a retry
+                        # after an exhausted budget or invalid response.
+                        if isinstance(exc, RuntimeBudgetExceeded):
+                            failure = RuntimeBudgetExceeded(error)
+                        elif isinstance(exc, ValueError):
+                            if not isinstance(failure, RuntimeBudgetExceeded):
+                                failure = ValueError(error)
+                        elif failure is None:
+                            failure = RuntimeError(error)
+                    else:
+                        error = str(exc)[:1000]
                     result = {
                         "assignment_id": assignment["assignment_id"],
                         "run_id": run_id, "worker": assignment["worker"],
                         "revision_round": revision_round, "status": "failed",
-                        "findings": [], "error": str(exc)[:1000],
+                        "findings": [], "error": error,
                     }
                 session.worker_results[run_id] = result
                 ledger.trace(

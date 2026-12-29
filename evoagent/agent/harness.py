@@ -4,6 +4,7 @@ from typing import Any, Dict, Optional, TypedDict
 
 from ..domain.diff_parser import ParsedDiff, parse_unified_diff
 from ..domain.models import ChangedLine, Finding, ReviewReport, Severity, TaskState, TraceEvent
+from .lead_session import has_failed_initial_worker
 from .reviewers import Reviewer
 from .runtime import (
     AgentRuntime, RuntimeBudgetExceeded, RuntimeCancelled, RuntimeNode,
@@ -77,15 +78,8 @@ class ReviewHarness:
         }
         self._ctx.step = max([item["step"] for item in (task or {}).get("trace", [])] or [0])
         self._ctx.task_id = task_id
-        checkpoints = self.store.load_checkpoints(task_id)
-        self._ctx.state = TaskState.PENDING
-        if checkpoints.get("planning", {}).get("status") == "completed":
-            self._ctx.state = TaskState.PLANNING
-        if checkpoints.get("executing", {}).get("status") == "completed":
-            self._ctx.state = TaskState.EXECUTING
-        if checkpoints.get("reviewing", {}).get("status") == "completed":
-            self._ctx.state = TaskState.REVIEWING
         try:
+            self._ctx.state = self._restore_state(task_id)
             result = self.runtime.execute(
                 state,
                 [
@@ -123,6 +117,23 @@ class ReviewHarness:
             except Exception:
                 pass
             raise
+
+    def _restore_state(self, task_id: str) -> TaskState:
+        checkpoints = self.store.load_checkpoints(task_id)
+        if has_failed_initial_worker(checkpoints):
+            # A pre-upgrade crash can leave both outputs marked complete.
+            # Invalidate the report first so another crash is safe.
+            for name in ("reviewing", "executing"):
+                cached = checkpoints.pop(name, None)
+                if cached and cached.get("status") == "completed":
+                    self.store.save_checkpoint(
+                        task_id, name, {}, "failed", cached["attempt"],
+                        "Incomplete initial worker review",
+                    )
+        for name in reversed(self.node_order):
+            if checkpoints.get(name, {}).get("status") == "completed":
+                return TaskState(name.upper())
+        return TaskState.PENDING
 
     def resume(
         self, task_id: str, repository: str, pull_request: Optional[int], diff: str,

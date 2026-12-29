@@ -16,14 +16,28 @@ PROTOCOL = "lead-workers-v3"
 
 # Fields restored from a checkpoint; anything else in the saved dict is
 # ignored so unknown keys from future versions cannot corrupt a resume.
-_STATE_FIELDS = frozenset({
-    "phase", "scanner_complete", "scanner_findings", "scanner_components",
-    "delegations", "lead_delegation", "risk_level", "worker_results",
+_DELEGATION_FIELDS = frozenset({
+    "scanner_complete", "scanner_findings", "scanner_components",
+    "delegations", "lead_delegation", "risk_level", "context_management",
+})
+_STATE_FIELDS = _DELEGATION_FIELDS | {
+    "phase", "worker_results",
     "lead_assessments", "revision_results", "revision_rounds",
     "critic_decisions", "critic_candidates", "critic_complete",
     "candidate_findings_before_critic", "lead_final", "accepted_findings",
-    "stop_reason", "context_management",
-})
+    "stop_reason",
+}
+
+
+def has_failed_initial_worker(checkpoints: Dict[str, Any]) -> bool:
+    state = (checkpoints.get(CHECKPOINT_NAME) or {}).get("state") or {}
+    if state.get("protocol") != PROTOCOL:
+        return False
+    results = (state.get("session") or {}).get("worker_results") or {}
+    return any(
+        result.get("status") == "failed" and not result.get("revision_round")
+        for result in results.values()
+    )
 
 
 class LeadSession:
@@ -54,15 +68,26 @@ class LeadSession:
         session = cls()
         if not task_id:
             return session
-        checkpoint = (store.load_checkpoints(task_id) or {}).get(CHECKPOINT_NAME) or {}
+        checkpoints = store.load_checkpoints(task_id) or {}
+        checkpoint = checkpoints.get(CHECKPOINT_NAME) or {}
         state = checkpoint.get("state") or {}
         if state.get("protocol") != PROTOCOL:
             return session
         if state.get("execution"):
             ledger.restore(state["execution"])
         restored = state.get("session") or {}
+        fields = _STATE_FIELDS
+        if has_failed_initial_worker(checkpoints):
+            # Older versions could finalize an incomplete review. Only the
+            # delegation and successful first-round work are safe to reuse.
+            fields = _DELEGATION_FIELDS
+            session.phase = "delegated"
+            session.worker_results = {
+                key: result for key, result in restored["worker_results"].items()
+                if result.get("status") == "completed" and not result.get("revision_round")
+            }
         for key, value in restored.items():
-            if key in _STATE_FIELDS:
+            if key in fields:
                 setattr(session, key, value)
         context_manager.restore(task_id, restored.get("context_management"))
         return session
