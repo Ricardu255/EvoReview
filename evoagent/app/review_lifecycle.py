@@ -227,8 +227,6 @@ class ReviewLifecycleService:
             raise ValueError("task payload is no longer available")
         tenant = task.get("tenant_id", "default")
         recover = self.queue.backend == "redis-streams"
-        if self.quota is not None and not recover:
-            self.quota.reserve_review(tenant)
         # Checkpoints belong to the task. Each explicit resume is a distinct
         # delivery, while automatic retries keep the same message ID.
         task_input = task.get("input") or {}
@@ -237,7 +235,7 @@ class ReviewLifecycleService:
             task_id, tenant, expected_state=task["state"],
             previous_id=task_input.get("resume_id", ""), resume_id=resume_id,
             additional_tokens=additional, recover_delivery=recover,
-            quota_defaults=self.quota.defaults if recover and self.quota is not None else None,
+            quota_defaults=self.quota.defaults if self.quota is not None else None,
         ):
             raise ValueError("task state changed; resume was not applied")
         submit_review(self.store, self.queue, review_message(
