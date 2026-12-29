@@ -1,6 +1,6 @@
 """Compatibility facade for the review application services."""
 import logging
-from threading import Timer
+from threading import Event, Timer
 from typing import Any, Dict, Optional
 
 from .agent.batch_review import BatchReview, ReviewConflict
@@ -14,6 +14,7 @@ from .app.github import GitHubApplicationService
 from .app.maintenance import DataRetention
 from .app.policies import ReviewPolicy
 from .app.quotas import TenantQuotaService
+from .app.review_delivery import ReviewDeliveryRecovery
 from .app.reviews import ReviewsApplicationService
 from .app.skills import SkillApplicationService
 from .bootstrap import (
@@ -90,8 +91,8 @@ class ReviewService:
             ),
         )
 
-        # The queue starts empty, so its callbacks can be bound before the
-        # review service exists. They only resolve it when a job is delivered.
+        # A Redis stream can already contain work during a cold restart.
+        self._reviews_ready = Event()
         self.queue = container.build_queue(
             self._process_queued, self._on_dead_letter
         )
@@ -132,12 +133,21 @@ class ReviewService:
             audit_days=self.settings.audit_retention_days,
             alert_days=self.settings.alert_retention_days,
         )
+        self._reviews_ready.set()
         self._retention.start()
+        self._delivery_recovery = None
+        if self.settings.redis_url:
+            self._delivery_recovery = ReviewDeliveryRecovery(
+                self.store, self.queue, lambda: self.chat_client is not None,
+            )
+            self._delivery_recovery.start()
         if not self.settings.redis_url and self.chat_client is not None:
             self._recover_local_tasks()
 
     def close(self, timeout: float = 5.0) -> None:
         """Stop background maintenance and delivery threads."""
+        if self._delivery_recovery is not None:
+            self._delivery_recovery.close(timeout)
         self._retention.stop()
         if getattr(self, "_recover_timer", None) is not None:
             self._recover_timer.cancel()
@@ -413,6 +423,8 @@ class ReviewService:
         )
 
     def _process_queued(self, payload: Dict[str, Any]) -> None:
+        if not self._reviews_ready.wait(timeout=5):
+            raise RuntimeError("review service is still starting")
         return self._reviews_app.process_queued(payload)
 
     def _on_dead_letter(self, payload: Dict[str, Any], error: str) -> None:

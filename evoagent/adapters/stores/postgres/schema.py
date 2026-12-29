@@ -13,6 +13,10 @@ class PostgresSchemaMixin:
                 tenant_id TEXT NOT NULL, key_hash TEXT NOT NULL, request_hash TEXT NOT NULL,
                 task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,
                 PRIMARY KEY(tenant_id, key_hash))""",
+            """CREATE TABLE IF NOT EXISTS review_outbox (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                message_id TEXT NOT NULL, due_at BIGINT NOT NULL)""",
+            "CREATE INDEX IF NOT EXISTS review_outbox_due ON review_outbox(due_at,task_id)",
             """CREATE TABLE IF NOT EXISTS trace_events (
                 id BIGSERIAL PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), step INTEGER NOT NULL,
                 state TEXT NOT NULL, message TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL)""",

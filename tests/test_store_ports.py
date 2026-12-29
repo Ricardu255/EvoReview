@@ -48,6 +48,7 @@ class StorePortCompositionTests(unittest.TestCase):
             TaskStorePort: {
                 "create", "transition", "get", "save_checkpoint",
                 "record_submission_failure", "create_review_once",
+                "lease_review_deliveries", "confirm_review_delivery",
             },
             MemoryStorePort: {"save_agent_memory", "list_agent_memories"},
             FailureStorePort: {"record_failure_case", "save_evaluation_case"},
@@ -71,9 +72,10 @@ class StorePortCompositionTests(unittest.TestCase):
         # plus batched-engine startup recovery (interrupted_tasks), and
         # task-level execution ownership claim/query (claim_execution,
         # execution_owned), durable delivery epoch helpers, atomic dead-letter
-        # resolution, guarded submission failure recording and keyed review creation.
+        # resolution, guarded submission failure recording, keyed review creation,
+        # and lease/confirmation for Redis review deliveries.
         names = {name for name in dir(StoreProtocol) if not name.startswith("_")}
-        self.assertEqual(96, len(names))
+        self.assertEqual(98, len(names))
 
 
 if __name__ == "__main__":

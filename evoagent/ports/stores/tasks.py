@@ -20,8 +20,17 @@ class TaskStorePort(ReviewStore, Protocol):
         self, task_id: str, repository: str, pull_request: Optional[int],
         payload: Dict[str, Any], tenant_id: str, *, diff: str,
         key_hash: str, request_hash: str, quota_defaults: Dict[str, Any],
+        recover_delivery: bool = False,
     ) -> Optional[Dict[str, str]]:
         """Reserve once and create atomically. Return an existing task on replay."""
+        ...
+
+    def lease_review_deliveries(self, limit: int = 16) -> list:
+        """Reserve a bounded batch of due Redis deliveries for retry."""
+        ...
+
+    def confirm_review_delivery(self, task_id: str, message_id: str) -> None:
+        """Retire only the confirmed round."""
         ...
 
     def transition(
@@ -44,6 +53,7 @@ class TaskStorePort(ReviewStore, Protocol):
 
     def record_submission_failure(
         self, task_id: str, tenant_id: str, expected_resume_id: str, error: str,
+        *, require_intent: bool = False,
     ) -> bool:
         """Return whether the pending round was failed or cancelled."""
         ...
@@ -79,6 +89,7 @@ class TaskStorePort(ReviewStore, Protocol):
     def prepare_resume(
         self, task_id: str, tenant_id: str, *, expected_state: Optional[str] = None,
         previous_id: str = "", resume_id: str = "", additional_tokens: int = 0,
+        recover_delivery: bool = False, quota_defaults: Optional[Dict[str, Any]] = None,
     ) -> bool:
         ...
 

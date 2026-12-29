@@ -315,9 +315,19 @@ For `POST /v1/reviews?async=true`, send one `Idempotency-Key` header per logical
 - A new request returns `202` after queue submission. The task, input, key binding and daily review reservation commit together before the queue call.
 - A matching retry returns `200` with `task_id`, current `state` and `replayed: true`. It consumes no additional review quota and does not submit a message. A `PENDING` response does not prove Redis received the original message. Inspect `/v1/tasks/{task_id}` before deciding how to proceed.
 - Reusing a key with different review inputs returns `409`. Malformed or repeated keys return `400`. Request validation and access checks still apply.
-- The binding lasts as long as the task, including after payload retention. The store keeps hashes of the scoped key and normalized request. Requests without a key, synchronous reviews and explicit resumes retain their existing behavior.
+- The binding lasts as long as the task, including after payload retention. The store keeps hashes of the scoped key and normalized request. Requests without a key, synchronous reviews and explicit resumes do not use this binding.
 
 Upgrade all API instances before relying on this header. The SQLite and PostgreSQL stores create `review_requests` at startup. Existing tasks receive no key. During legacy tenant adoption, a conflicting key and its original task stay together in the old tenant. Rolling back to an earlier API leaves the table in place but stops honoring keys.
+
+### Recovering interrupted Redis submissions
+
+With Redis Streams, asynchronous reviews (with or without a request key) and explicit resumes commit a delivery intent with the task input and quota reservation. A crash after that commit can lead to execution even if the client never receives a 202. Use a request key for safe retries of new reviews. For a resume, check the original task before adding any more tokens.
+
+A running service with a configured model and ready Redis coordination polls every second. After a 10-second grace period it can lease up to 16 due intents per poll. Each retry reuses the original task or resume ID, target and budget. A failed retry or another crash leaves the intent eligible again after 10 seconds. A successful enqueue or worker claim clears that round. A foreground submission error still follows the guarded failure path. Check task state before an explicit resume.
+
+Delivery is at least once. A crash after XADD can leave duplicate stream entries. The queue and task store fence execution by round. This mechanism does not repair data lost by Redis after confirmation, guarantee exactly-once external comments, or scan historical pending tasks.
+
+SQLite and PostgreSQL create an empty `review_outbox` and due-time index on upgrade. No intent is inferred for old tasks, synchronous requests, deferred webhook creation or shadow reviews. Upgrade all producers and workers against the same database and stream. Before rollback, stop intake and drain or reconcile outstanding rows. Older versions ignore this table, so outstanding intents may run on a later upgrade.
 
 ## Isolation and Task Recovery
 

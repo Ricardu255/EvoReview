@@ -14,8 +14,8 @@ from ....ports.execution import (
     ClaimResult,
 )
 from ....time_utils import utc_now
+from .delivery import ReviewOutboxMixin
 from .rows import decode_json
-from .sql import SqlStoreMixin
 
 
 EXECUTION_OWNER_NODE = "review-v2-execution-owner"
@@ -31,7 +31,7 @@ TERMINAL_STATES = {
 }
 
 
-class TaskLifecycleMixin(SqlStoreMixin):
+class TaskLifecycleMixin(ReviewOutboxMixin):
     def create(
         self, task_id: str, repository: str, pull_request: Optional[int],
         payload: Dict[str, Any], tenant_id: str = "default",
@@ -53,11 +53,13 @@ class TaskLifecycleMixin(SqlStoreMixin):
         self, task_id: str, repository: str, pull_request: Optional[int],
         payload: Dict[str, Any], tenant_id: str, *, diff: str,
         key_hash: str, request_hash: str, quota_defaults: Dict[str, Any],
+        recover_delivery: bool = False,
     ) -> Optional[Dict[str, str]]:
         # Lock even the first use of the key. A replay must bypass quota
         # admission, including when the original request used the last slot.
-        with self._transaction(write=True, key="review:%s:%s" % (tenant_id, key_hash)) as conn:
-            row = conn.execute(self._sql(
+        lock = "review:%s:%s" % (tenant_id, key_hash) if key_hash else ""
+        with self._transaction(write=True, key=lock) as conn:
+            row = key_hash and conn.execute(self._sql(
                 "SELECT r.task_id, r.request_hash, t.state FROM review_requests r "
                 "JOIN tasks t ON t.id=r.task_id AND t.tenant_id=r.tenant_id "
                 "WHERE r.tenant_id=? AND r.key_hash=?"
@@ -74,9 +76,12 @@ class TaskLifecycleMixin(SqlStoreMixin):
                 raise QuotaExceeded("tenant daily review, token or cost quota is exhausted")
             self._insert_task(conn, task_id, repository, pull_request, payload, tenant_id, now)
             self._write_task_payload(conn, task_id, diff)
-            conn.execute(self._sql(
-                "INSERT INTO review_requests(tenant_id,key_hash,request_hash,task_id) VALUES (?,?,?,?)"
-            ), (tenant_id, key_hash, request_hash, task_id))
+            if recover_delivery:
+                self._record_delivery(conn, task_id, task_id)
+            if key_hash:
+                conn.execute(self._sql(
+                    "INSERT INTO review_requests(tenant_id,key_hash,request_hash,task_id) VALUES (?,?,?,?)"
+                ), (tenant_id, key_hash, request_hash, task_id))
             return None
 
     def _locked_task(self, conn, task_id, tenant_id=None):
@@ -216,6 +221,8 @@ class TaskLifecycleMixin(SqlStoreMixin):
                     "generation": next_generation,
                 }, ensure_ascii=False), None, utc_now(),
             ))
+            if expected_resume_id is not None:
+                self._clear_delivery(conn, task_id, expected_resume_id or task_id)
             return ClaimResult(CLAIMED, requested_epoch, next_generation)
 
     def execution_owned(self, task_id: str, token: Optional[str]) -> bool:
@@ -257,6 +264,7 @@ class TaskLifecycleMixin(SqlStoreMixin):
 
     def record_submission_failure(
         self, task_id: str, tenant_id: str, expected_resume_id: str, error: str,
+        *, require_intent: bool = False,
     ) -> bool:
         """Resolve a producer error only while its own round is still unclaimed."""
         if not tenant_id:
@@ -273,6 +281,11 @@ class TaskLifecycleMixin(SqlStoreMixin):
             if self._lock_execution_owner(conn, task_id) is not None:
                 return False
 
+            # A slow producer may time out after a dispatcher confirmed XADD
+            # but before a worker claimed it. Do not fail a confirmed round.
+            removed = self._clear_delivery(conn, task_id, expected_resume_id or task_id)
+            if require_intent and not removed:
+                return False
             step = self._next_trace_step(conn, task_id)
             if row["cancel_requested"]:
                 self._write_cancel(conn, task_id, TraceEvent(
@@ -296,6 +309,15 @@ class TaskLifecycleMixin(SqlStoreMixin):
             conn.execute(self._sql(
                 "UPDATE tasks SET cancel_requested=?,updated_at=? WHERE id=?"
             ), (True, now, task_id))
+            # An interrupted handoff may have no worker to consume a cancellation.
+            if row["state"] == TaskState.PENDING.value:
+                message_id = decode_json(row["input_json"]).get("resume_id") or task_id
+                if (self._lock_execution_owner(conn, task_id) is None
+                        and self._clear_delivery(conn, task_id, message_id)):
+                    self._write_cancel(conn, task_id, TraceEvent(
+                        self._next_trace_step(conn, task_id), TaskState.CANCELLED,
+                        "Cancelled before delivery", now,
+                    ))
             # Paused tasks have no worker left to consume a cancellation.
             if row["state"] == TaskState.PAUSED_BUDGET.value:
                 step = self._next_trace_step(conn, task_id)
@@ -307,6 +329,7 @@ class TaskLifecycleMixin(SqlStoreMixin):
     def prepare_resume(
         self, task_id: str, tenant_id: str, *, expected_state: Optional[str] = None,
         previous_id: str = "", resume_id: str = "", additional_tokens: int = 0,
+        recover_delivery: bool = False, quota_defaults: Optional[Dict[str, Any]] = None,
     ) -> bool:
         with self._transaction(write=True) as conn:
             # Lock order task-row -> owner-row, matching claims and fenced writes.
@@ -321,6 +344,18 @@ class TaskLifecycleMixin(SqlStoreMixin):
                 row["state"] != expected_state or value.get("resume_id", "") != previous_id
             ):
                 return False
+            if recover_delivery:
+                if not resume_id:
+                    raise ValueError("a delivery requires a new resume ID")
+                if not conn.execute(self._sql(
+                    "SELECT 1 FROM task_payloads WHERE task_id=?"
+                ), (task_id,)).fetchone():
+                    raise ValueError("task payload is no longer available")
+                if quota_defaults is not None and not self._consume_tenant_quota(
+                    conn, tenant_id, utc_now()[:10], reviews=1, defaults=quota_defaults,
+                ):
+                    raise QuotaExceeded("tenant daily review, token or cost quota is exhausted")
+                self._record_delivery(conn, task_id, resume_id)
             if resume_id:
                 value["resume_id"] = resume_id
             if additional_tokens:

@@ -363,6 +363,105 @@ class StoreContract:
         self.assertIsNone(self.store.get_task_payload(tid))
         self.assertIsNone(self._submit_keyed(_uid()))
 
+    def _pending_delivery(self, tid="task", key=""):
+        return self.store.create_review_once(
+            tid, "org/a", 3, {"source": "api", "installation_id": 7}, "tenant",
+            diff="diff", key_hash=key, request_hash="request", quota_defaults={},
+            recover_delivery=True,
+        )
+
+    def _expire_deliveries(self):
+        with self.store._transaction(write=True) as conn:
+            conn.execute("UPDATE review_outbox SET due_at=0")
+
+    def test_only_explicit_outbox_entries_become_due(self):
+        self.store.create("legacy", "org/a", 3, {}, "tenant")
+        self.store.save_task_payload("legacy", "diff")
+        self._submit_keyed("other")
+        self._pending_delivery("unkeyed")
+        self._pending_delivery("keyed", "key")
+        replay = self._pending_delivery("duplicate", "key")
+        self.assertEqual("keyed", replay["task_id"])
+        self.assertEqual([], self.store.lease_review_deliveries())
+        self._expire_deliveries()
+        items = self.store.lease_review_deliveries(limit=1)
+        self.assertEqual(["keyed"], [t["id"] for t in items])
+        self.assertEqual(7, items[0]["input"]["installation_id"])
+        self.assertEqual(["unkeyed"], [t["id"] for t in self.store.lease_review_deliveries()])
+        self.assertEqual([], self.store.lease_review_deliveries())
+
+    def test_two_dispatchers_and_a_crash_before_confirmation(self):
+        self._pending_delivery()
+        self._expire_deliveries()
+        barrier = threading.Barrier(2, timeout=10)
+
+        def lease(_):
+            barrier.wait()
+            return self.store.lease_review_deliveries()
+
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lease, range(2)))
+        self.assertEqual([0, 1], sorted(map(len, results)))
+        self._expire_deliveries()
+        self.assertEqual("task", self.store.lease_review_deliveries()[0]["id"])
+        self.store.confirm_review_delivery("task", "task")
+        self._expire_deliveries()
+        self.assertEqual([], self.store.lease_review_deliveries())
+
+    def test_claim_and_guarded_failure_retire_intents(self):
+        self._pending_delivery("claimed")
+        self._pending_delivery("failed")
+        claim = self.store.claim_execution("claimed", "tenant", "token", expected_resume_id="")
+        self.assertEqual(CLAIMED, claim.status)
+        self.assertTrue(self.store.record_submission_failure("failed", "tenant", "", "offline"))
+        self._expire_deliveries()
+        self.assertEqual([], self.store.lease_review_deliveries())
+        self.assertEqual("FAILED", self.store.get("failed")["state"])
+
+    def test_old_receipt_cannot_remove_resumed_delivery_or_reapply_budget(self):
+        self._pending_delivery()
+        self.assertFalse(self.store.request_cancel("task", "other"))
+        self.assertTrue(self.store.request_cancel("task", "tenant"))
+        self.assertEqual("CANCELLED", self.store.get("task")["state"])
+        self._expire_deliveries()
+        self.assertEqual([], self.store.lease_review_deliveries())
+        args = dict(expected_state="CANCELLED", resume_id="next", additional_tokens=500,
+                    recover_delivery=True, quota_defaults={})
+        self.assertTrue(self.store.prepare_resume("task", "tenant", **args))
+        self.assertFalse(self.store.prepare_resume("task", "tenant", **args))
+        self.store.confirm_review_delivery("task", "task")
+        self.assertFalse(self.store.record_submission_failure("task", "tenant", "", "late"))
+        self._expire_deliveries()
+        item, = self.store.lease_review_deliveries()
+        self.assertEqual("next", item["input"]["resume_id"])
+        self.assertEqual(500, item["input"]["additional_budget_tokens"])
+        self.assertEqual(2, self.store.get_tenant_usage("tenant", utc_now()[:10])["reviews"])
+
+    def test_outbox_is_atomic_with_payload_budget_and_key(self):
+        with patch.object(self.store, "_record_delivery", side_effect=RuntimeError("rollback")):
+            with self.assertRaisesRegex(RuntimeError, "rollback"):
+                self._pending_delivery(key="key")
+        self.assertIsNone(self.store.get("task"))
+        self.assertIsNone(self.store.get_task_payload("task"))
+        self.assertIsNone(self._pending_delivery(key="key"))
+        self.store.request_cancel("task", "tenant")
+        with patch.object(self.store, "_record_delivery", side_effect=RuntimeError("rollback")):
+            with self.assertRaisesRegex(RuntimeError, "rollback"):
+                self.store.prepare_resume("task", "tenant", resume_id="new", additional_tokens=100,
+                                          recover_delivery=True, quota_defaults={})
+        task = self.store.get("task")
+        self.assertEqual("CANCELLED", task["state"])
+        self.assertNotIn("additional_budget_tokens", task["input"])
+        self.assertEqual(1, self.store.get_tenant_usage("tenant", utc_now()[:10])["reviews"])
+
+    def test_missing_payload_fails_closed_before_any_enqueue(self):
+        self._pending_delivery()
+        with self.store._transaction(write=True) as conn:
+            conn.execute("DELETE FROM task_payloads")
+        self._expire_deliveries()
+        self.assertEqual([], self.store.lease_review_deliveries())
+        self.assertEqual("FAILED", self.store.get("task")["state"])
+
     def test_submission_failure_checks_tenant_round_and_owner(self):
         task = "submit-" + _uid()
         self.store.create(task, "org/a", 1, {}, "a")
