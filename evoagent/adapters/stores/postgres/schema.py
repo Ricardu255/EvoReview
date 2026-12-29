@@ -97,6 +97,10 @@ class PostgresSchemaMixin:
                 daily_tokens INTEGER NOT NULL DEFAULT 0,
                 daily_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
                 updated_at TIMESTAMPTZ NOT NULL)""",
+            """CREATE TABLE IF NOT EXISTS github_creations (
+                tenant_id TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL,
+                token TEXT NOT NULL, remote_id BIGINT, updated_at TEXT NOT NULL,
+                PRIMARY KEY(tenant_id,kind,target))""",
             """CREATE TABLE IF NOT EXISTS github_delivery_state (
                 tenant_id TEXT NOT NULL, repository TEXT NOT NULL,
                 pull_request INTEGER NOT NULL, head_sha TEXT NOT NULL,

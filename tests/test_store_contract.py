@@ -159,6 +159,21 @@ class StoreContract:
             [open_alert["id"]], [item["id"] for item in remaining_alerts],
         )
 
+    def test_github_creation_receipts_are_fenced_and_tenant_scoped(self):
+        key = ("org", "summary", "issue")
+        self.assertTrue(self.store.reserve_github_creation(*key, "first"))
+        self.assertFalse(self.store.reserve_github_creation(*key, "other"))
+        self.assertFalse(self.store.settle_github_creation(*key, "other", 1))
+        self.assertTrue(self.store.settle_github_creation(*key, "first", None))
+        self.assertTrue(self.store.reserve_github_creation(*key, "second"))
+        self.assertFalse(self.store.settle_github_creation(*key, "first", None))
+        self.assertTrue(self.store.settle_github_creation(*key, "second", 7))
+        self.assertTrue(self.store.settle_github_creation(*key, "second", 7))
+        self.assertFalse(self.store.settle_github_creation(*key, "second", 8))
+        self.assertFalse(self.store.settle_github_creation(*key, "second", None))
+        self.assertEqual(7, self.store.get_github_creation(*key)["remote_id"])
+        self.assertIsNone(self.store.get_github_creation("another", *key[1:]))
+
     def test_github_delivery_state_is_scoped_by_head_sha(self):
         self.assertIsNone(self.store.get_github_delivery_state(
             "tenant-a", "org/repo", 1, "sha-1",

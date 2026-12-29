@@ -75,7 +75,8 @@ class StorePortCompositionTests(unittest.TestCase):
         # resolution, guarded submission failure recording, keyed review creation,
         # and lease/confirmation for Redis review deliveries.
         names = {name for name in dir(StoreProtocol) if not name.startswith("_")}
-        self.assertEqual(98, len(names))
+        # Durable GitHub creation reservations and receipts add three methods.
+        self.assertEqual(101, len(names))
 
 
 if __name__ == "__main__":

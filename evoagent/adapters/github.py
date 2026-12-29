@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Dict
 
 from .. import __version__
+from ..errors import GitHubCreateRejected
 
 
 USER_AGENT = "EvoReview/" + __version__
@@ -179,6 +180,36 @@ class GitHubClient:
                     raise RuntimeError("GitHub API redirected to a non-GitHub host")
             return None
 
+    def _github_pages(self, url, field=None):
+        for page in range(1, 11):
+            query = "&" if "?" in url else "?"
+            suffix = "&page=%d" % page if page > 1 else ""
+            batch = self._json("GET", url + query + "per_page=100" + suffix)
+            if field is not None and isinstance(batch, dict):
+                batch = batch.get(field)
+            if not isinstance(batch, list) or any(not isinstance(item, dict) for item in batch):
+                raise RuntimeError("invalid GitHub list response")
+            yield from batch
+            if len(batch) < 100:
+                return
+        raise RuntimeError("GitHub list truncated; cannot establish absence")
+
+    def find_issue_comment(self, issue: str, prefix: str):
+        for item in self._github_pages(issue + "/comments"):
+            body = str(item.get("body", ""))
+            if body == prefix or body.startswith(prefix + "\n"):
+                if not item.get("id"):
+                    raise RuntimeError("GitHub comment missing ID")
+                return item["id"]
+        return None
+
+    def create_issue_comment(self, issue: str, body: str) -> dict:
+        return self._json("POST", issue + "/comments", {"body": body}, idempotent=False)
+
+    def update_issue_comment(self, issue: str, comment_id: int, body: str) -> dict:
+        url = issue.rsplit("/", 1)[0] + "/comments/%d" % comment_id
+        return self._json("PATCH", url, {"body": body})
+
     def upsert_comment(self, api_url: str, markdown: str, marker: str) -> None:
         """Update this service's existing review comment instead of creating duplicates."""
         comments_url = api_url.rstrip("/") + "/comments"
@@ -259,7 +290,9 @@ class GitHubClient:
                     retryable = False
                 if not retryable or attempt >= self.max_attempts:
                     detail = exc.read(1000).decode("utf-8", errors="replace")
-                    raise RuntimeError(
+                    rejected = method == "POST" and exc.code in {400, 401, 403, 404, 410, 422, 429}
+                    error = GitHubCreateRejected if rejected else RuntimeError
+                    raise error(
                         "GitHub API %s %s returned HTTP %d: %s"
                         % (method, url, exc.code, detail)
                     ) from exc
