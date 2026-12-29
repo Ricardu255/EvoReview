@@ -343,6 +343,8 @@ Prompt versions, evaluation samples, evolution runs, and dead-letter operations 
 
 The default batched engine runs review workers serially so they reserve tokens in a predictable order. When a review reaches `PAUSED_BUDGET`, open it in the task console to add tokens or cancel. The API accepts `POST /v1/tasks/{id}/resume` with `{"additional_tokens": 40000}` (1–1,000,000 tokens per top-up). Send `{}` to resume a failed or cancelled review without a top-up. A successful enqueue only acknowledges delivery to the queue. Check task status for completion.
 
+In the single-pass engine, every initial worker must finish before a review can succeed. If a worker fails, retries reuse completed assignments. If retries run out, the task fails without publishing a report or posting a comment. Resuming an interrupted review discards any draft report based on failed initial work. Previously successful tasks keep their reports.
+
 Each accepted resume consumes one daily review slot, in addition to the original review. Both the in-memory queue and Redis Streams reserve that slot in the same database transaction as the new round and any budget increase. When two requests target the same paused round, only the winner consumes a slot. A quota denial leaves the task and budget unchanged.
 
 The slot counts once the transaction commits, even if queue submission later fails. Automatic retries of that round do not consume another slot. A later explicit resume of a failed, cancelled or newly paused task starts a new round.
