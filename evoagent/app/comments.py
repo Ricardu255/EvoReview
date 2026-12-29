@@ -4,7 +4,7 @@ import logging
 import time
 from typing import Any, Callable, Dict, Optional
 
-from .github_publication import publish_summary
+from .github_publication import publish_check, publish_inline, publish_summary
 from ..domain.report import to_inline_markdown, to_markdown
 from ..ports.execution import delivery_lost
 from ..ports.stores.ownership import OwnedStore
@@ -117,15 +117,12 @@ class ReviewCommentService:
             return
         if not repository or pull_request is None:
             return
-        state = self._delivery_state(
-            tenant_id, repository, pull_request, head_sha,
-        )
-        if (
-            (state and state.get("inline_delivered"))
-            or task_input.get("inline_review_delivered")
-        ):
+        if task_input.get("inline_review_delivered") or delivery_lost():
             return
         try:
+            state = self._delivery_state(tenant_id, repository, pull_request, head_sha)
+            if state and state.get("inline_delivered"):
+                return
             comments = []
             for finding in value.get("findings", [])[:20]:
                 if not finding.get("path") or not finding.get("line"):
@@ -141,8 +138,8 @@ class ReviewCommentService:
                 })
             if not comments:
                 return
-            client.post_review(
-                repository, int(pull_request),
+            publish_inline(
+                self.store, client, tenant_id, repository, int(pull_request), head_sha, task_id,
                 "EvoReview found %d actionable issue(s) in this change."
                 % len(comments),
                 comments,
@@ -151,7 +148,7 @@ class ReviewCommentService:
             task_input["inline_review_delivered"] = True
             self._remember_delivery(task_id, {"inline_review_delivered": True})
             marker = getattr(self.store, "mark_github_inline_delivered", None)
-            if callable(marker):
+            if head_sha and callable(marker):
                 marker(tenant_id, repository, pull_request, head_sha)
         except Exception as exc:
             # The summary comment is already delivered.  Inline comments are a
@@ -192,20 +189,21 @@ class ReviewCommentService:
             len(findings), value.get("risk", "unknown"),
         )
         summary = str(value.get("summary", ""))[:65000]
-        state = self._delivery_state(
-            tenant_id, repository, pull_request, head_sha,
-        )
-        if state and state.get("check_run_id"):
-            task_input["check_run_id"] = state["check_run_id"]
         try:
+            state = self._delivery_state(tenant_id, repository, pull_request, head_sha)
+            if delivery_lost():
+                return
+            if state and state.get("check_run_id"):
+                task_input["check_run_id"] = state["check_run_id"]
             check_run_id = task_input.get("check_run_id")
             if check_run_id:
                 client.update_check_run(
                     repository, int(check_run_id), conclusion, title, summary,
                 )
             else:
-                result = client.create_check_run(
-                    repository, head_sha, conclusion, title, summary,
+                result = publish_check(
+                    self.store, client, tenant_id, repository, pull_request,
+                    head_sha, task_id, conclusion, title, summary,
                 )
                 if isinstance(result, dict) and result.get("id"):
                     task_input["check_run_id"] = result["id"]
@@ -213,7 +211,7 @@ class ReviewCommentService:
                         task_id, {"check_run_id": result["id"]},
                     )
                     setter = getattr(self.store, "set_github_check_run", None)
-                    if callable(setter):
+                    if pull_request is not None and callable(setter):
                         setter(
                             tenant_id, repository, pull_request,
                             head_sha, result["id"],
@@ -242,11 +240,8 @@ class ReviewCommentService:
         getter = getattr(self.store, "get_github_delivery_state", None)
         if not callable(getter):
             return None
-        try:
-            return getter(tenant_id, repository, int(pull_request), head_sha)
-        except Exception:
-            logger.exception("failed to read GitHub delivery state")
-            return None
+        # An unreadable legacy receipt is not proof that a create is safe.
+        return getter(tenant_id, repository, int(pull_request), head_sha)
 
     def _remember_delivery(self, task_id: str, values: Dict[str, Any]) -> None:
         try:

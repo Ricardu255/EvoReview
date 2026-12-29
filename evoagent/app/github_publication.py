@@ -1,4 +1,5 @@
 """Coordinate GitHub creates across API instances and process restarts."""
+import json
 import uuid
 
 from ..errors import GitHubCreateRejected
@@ -75,3 +76,50 @@ def publish_summary(store, client, tenant, issue_url, markdown, marker):
         find=lambda token: client.find_issue_comment(issue, prefix(token)),
         update=lambda rid, token: client.update_issue_comment(issue, rid, body(token)),
     )
+
+
+def _addon_key(tenant, kind, repository, number, head, task_id):
+    # Unversioned deliveries cannot be shared safely across tasks.
+    number = int(number) if number is not None else None
+    scope = task_id if not head or number is None else ""
+    target = json.dumps([repository.lower(), number, head, scope], separators=(",", ":"))
+    return tenant, kind, target
+
+
+def publish_inline(store, client, tenant, repository, number, head, task_id, body, comments):
+    if not callable(getattr(client, "find_inline_review", None)):
+        return client.post_review(repository, number, body, comments)
+
+    def marker(token):
+        return "<!-- evoagent-inline:%s -->" % token
+
+    return publish_once(
+        store, _addon_key(tenant, "review", repository, number, head, task_id),
+        create=lambda token: client.post_review(
+            repository, number, marker(token) + "\n" + body, comments, commit_id=head,
+        ),
+        find=lambda token: client.find_inline_review(repository, number, head, marker(token)),
+        # The submitted review already contains the inline comments.
+        update=lambda rid, token: None,
+    )
+
+
+def publish_check(store, client, tenant, repository, number, head, task_id,
+                  conclusion, title, summary):
+    if not callable(getattr(client, "find_check_run", None)):
+        return client.create_check_run(repository, head, conclusion, title, summary)
+
+    def external_id(token):
+        return "evoreview-" + token
+
+    rid = publish_once(
+        store, _addon_key(tenant, "check", repository, number, head, task_id),
+        create=lambda token: client.create_check_run(
+            repository, head, conclusion, title, summary, external_id=external_id(token),
+        ),
+        find=lambda token: client.find_check_run(repository, head, external_id(token)),
+        update=lambda check_id, token: client.update_check_run(
+            repository, check_id, conclusion, title, summary,
+        ),
+    )
+    return {"id": rid}

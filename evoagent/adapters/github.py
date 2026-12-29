@@ -121,7 +121,7 @@ class GitHubClient:
 
     def create_check_run(
         self, repository: str, head_sha: str, conclusion: str,
-        title: str, summary: str,
+        title: str, summary: str, *, external_id: str = "",
     ) -> dict:
         repository = self._validate_repository(repository)
         head_sha = str(head_sha or "").strip()
@@ -131,6 +131,7 @@ class GitHubClient:
             "POST", "https://api.github.com/repos/%s/check-runs" % repository,
             {
                 "name": "EvoReview", "head_sha": head_sha,
+                **({"external_id": external_id} if external_id else {}),
                 "status": "completed", "conclusion": conclusion,
                 "output": {"title": title[:255], "summary": summary[:65000]},
             },
@@ -153,13 +154,16 @@ class GitHubClient:
 
     def post_review(
         self, repository: str, number: int, body: str,
-        comments: list, event: str = "COMMENT",
+        comments: list, event: str = "COMMENT", *, commit_id: str = "",
     ) -> dict:
         repository = self._validate_repository(repository)
         return self._json(
             "POST", "https://api.github.com/repos/%s/pulls/%d/reviews"
             % (repository, int(number)),
-            {"body": body, "event": event, "comments": list(comments)},
+            {
+                "body": body, "event": event, "comments": list(comments),
+                **({"commit_id": commit_id} if commit_id else {}),
+            },
             idempotent=False,
         )
 
@@ -193,6 +197,27 @@ class GitHubClient:
             if len(batch) < 100:
                 return
         raise RuntimeError("GitHub list truncated; cannot establish absence")
+
+    def find_inline_review(self, repository: str, number: int, head_sha: str, marker: str):
+        repository = self._validate_repository(repository)
+        url = "https://api.github.com/repos/%s/pulls/%d/reviews" % (repository, int(number))
+        for item in self._github_pages(url):
+            if (item.get("state") == "COMMENTED"
+                    and (not head_sha or item.get("commit_id") == head_sha)
+                    and str(item.get("body", "")).partition("\n")[0].rstrip("\r") == marker):
+                return item.get("id")
+        return None
+
+    def find_check_run(self, repository: str, head_sha: str, external_id: str):
+        repository = self._validate_repository(repository)
+        ref = urllib.parse.quote(head_sha, safe="")
+        url = ("https://api.github.com/repos/%s/commits/%s/check-runs"
+               "?filter=all&check_name=EvoReview") % (repository, ref)
+        for item in self._github_pages(url, field="check_runs"):
+            if (item.get("name") == "EvoReview" and item.get("head_sha") == head_sha
+                    and item.get("external_id") == external_id):
+                return item.get("id")
+        return None
 
     def find_issue_comment(self, issue: str, prefix: str):
         for item in self._github_pages(issue + "/comments"):
