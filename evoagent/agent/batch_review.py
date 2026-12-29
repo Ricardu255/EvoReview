@@ -16,7 +16,8 @@ from types import SimpleNamespace
 from ..adapters.llm import ModelResponseError
 from ..domain.models import ReviewReport, TaskState, TraceEvent
 from ..domain.modes import BATCHED_ENGINE as ENGINE
-from ..errors import PermanentTaskError
+from ..errors import ExecutionOwnershipLost, PermanentTaskError
+from ..ports.stores.ownership import OwnedStore
 from ..time_utils import utc_now
 from .harness import ReviewHarness
 from .review_batches import parse_batch, plan_batches, token_bound
@@ -210,7 +211,14 @@ class BatchReview:
         except Exception:
             pass
 
-    def run(self, task, diff):
+    def run(self, task, diff, execution_token=None):
+        if execution_token is None:
+            return self._run(task, diff)
+        engine = copy(self)
+        engine.store = OwnedStore(self.store, task["id"], execution_token)
+        return engine._run(task, diff)
+
+    def _run(self, task, diff):
         task_id = task["id"]
         tenant_id = task.get("tenant_id") or "default"
         saved = self.store.load_checkpoints(task_id)
@@ -334,23 +342,36 @@ class BatchReview:
                                               report.files_reviewed, report.collaboration)
             return report
         except TaskBudgetPaused as exc:
-            if self.store.is_cancelled(task_id):
-                self.store.cancel(task_id, self._event(task, TaskState.CANCELLED, "Review cancelled"))
+            try:
+                if self.store.is_cancelled(task_id):
+                    self.store.cancel(task_id, self._event(task, TaskState.CANCELLED, "Review cancelled"))
+                    return None
+                self._save(task_id, "review-v2-current", {"id": current, "status": "paused"})
+                self.store.transition(task_id, self._event(task, TaskState.PAUSED_BUDGET, str(exc)))
+            except ExecutionOwnershipLost:
                 return None
-            self._save(task_id, "review-v2-current", {"id": current, "status": "paused"})
-            self.store.transition(task_id, self._event(task, TaskState.PAUSED_BUDGET, str(exc)))
             return None
         except RuntimeCancelled as exc:
-            self._save(task_id, "review-v2-current", {"id": current, "status": "cancelled"})
-            self.store.cancel(task_id, self._event(task, TaskState.CANCELLED, str(exc)))
+            try:
+                self._save(task_id, "review-v2-current", {"id": current, "status": "cancelled"})
+                self.store.cancel(task_id, self._event(task, TaskState.CANCELLED, str(exc)))
+            except ExecutionOwnershipLost:
+                return None
+            return None
+        except ExecutionOwnershipLost:
             return None
         except Exception as exc:
-            self._save(task_id, "review-v2-current", {"id": current, "status": "failed",
-                       "error_code": getattr(exc, "code", "input_budget" if isinstance(exc, BatchInputTooLarge) else None)})
-            self.store.fail(task_id, str(exc), self._event(task, TaskState.FAILED, "Review failed"))
+            try:
+                self._save(task_id, "review-v2-current", {"id": current, "status": "failed",
+                           "error_code": getattr(exc, "code", "input_budget" if isinstance(exc, BatchInputTooLarge) else None)})
+                self.store.fail(task_id, str(exc), self._event(task, TaskState.FAILED, "Review failed"))
+            except ExecutionOwnershipLost:
+                return None
             if not isinstance(exc, (ValueError, RuntimeBudgetExceeded)):
                 try:
                     self.store.record_failure_case(task_id, "execution_error", {"error": str(exc)[:1000]})
+                except ExecutionOwnershipLost:
+                    return None
                 except Exception:
                     pass
             if isinstance(exc, (ValueError, ModelResponseError, RuntimeBudgetExceeded)):

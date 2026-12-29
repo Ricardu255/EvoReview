@@ -14,6 +14,7 @@ class ReviewStore(Protocol):
     def save_checkpoint(
         self, task_id: str, node: str, state: Dict[str, Any],
         status: str = "completed", attempt: int = 1, error: str = "",
+        execution_token: Optional[str] = None,
     ) -> None:
         ...
 

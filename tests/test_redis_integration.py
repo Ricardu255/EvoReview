@@ -1,6 +1,7 @@
 """Real Redis lease renewal and duplicate delivery, enabled in CI."""
 import json
 import os
+import hashlib
 import threading
 import time
 import unittest
@@ -32,13 +33,14 @@ def isolated_queue(test, handler, workers=1, **options):
         GROUP = "test-workers:" + suffix
 
     queue = IsolatedQueue(
-        handler, workers=workers, redis_url=redis_url(), **options,
+        handler, workers=workers, redis_url=redis_url(),
+        delivery_epoch=0, bootstrap_delivery_epoch=True, **options,
     )
 
     def cleanup():
         queue.close(timeout=5)
         client = queue._redis
-        client.delete(queue.STREAM, queue.DLQ)
+        client.delete(queue.STREAM, queue.DLQ, queue.EPOCH_KEY, queue.GENERATION)
 
     test.addCleanup(cleanup)
     return queue, suffix
@@ -74,8 +76,14 @@ class RedisIntegrationTests(unittest.TestCase):
             time.sleep(.8)
             finished.set()
 
-        first = IsolatedQueue(handler, workers=1, redis_url=os.environ["EVOAGENT_TEST_REDIS_URL"], lease_seconds=.2)
-        second = IsolatedQueue(handler, workers=1, redis_url=os.environ["EVOAGENT_TEST_REDIS_URL"], lease_seconds=.2)
+        first = IsolatedQueue(
+            handler, workers=1, redis_url=os.environ["EVOAGENT_TEST_REDIS_URL"],
+            lease_seconds=.2, delivery_epoch=0, bootstrap_delivery_epoch=True,
+        )
+        second = IsolatedQueue(
+            handler, workers=1, redis_url=os.environ["EVOAGENT_TEST_REDIS_URL"],
+            lease_seconds=.2, delivery_epoch=0, bootstrap_delivery_epoch=True,
+        )
         message_id = "integration:" + suffix
         payload = {"task_id": message_id, "tenant_id": "integration"}
         try:
@@ -96,7 +104,120 @@ class RedisIntegrationTests(unittest.TestCase):
             first.close()
             second.close()
             key = first._delivery_key({"message_id": message_id, "payload": payload})
-            first._redis.delete(first.STREAM, first.DLQ, "evoagent:delivery:lock:" + key, "evoagent:delivery:done:" + key)
+            first._redis.delete(
+                first.STREAM, first.DLQ, first.EPOCH_KEY, first.GENERATION,
+                first._prefix + ":lock:" + key, first._prefix + ":done:" + key,
+            )
+
+
+@unittest.skipUnless(os.getenv("EVOAGENT_TEST_REDIS_URL"), "set EVOAGENT_TEST_REDIS_URL to run Redis integration")
+class DeliveryEpochIntegrationTests(unittest.TestCase):
+    """Epoch bootstrap, missing/corrupt state and recovery scoping on real Redis."""
+
+    def make_queue(self, *, epoch=0, bootstrap=False, suffix=None):
+        suffix = suffix or uuid.uuid4().hex
+
+        class IsolatedQueue(TaskQueue):
+            STREAM = "evoagent:test:epoch-stream:" + suffix
+            DLQ = "evoagent:test:epoch-dlq:" + suffix
+            GROUP = "test-epoch-workers:" + suffix
+
+        queue = IsolatedQueue(
+            lambda payload: None, workers=1, redis_url=redis_url(),
+            delivery_epoch=epoch, bootstrap_delivery_epoch=bootstrap,
+            lease_seconds=.2,
+        )
+        self.addCleanup(queue.close, False)
+        client = queue._redis
+        for key in (
+            queue.STREAM, queue.DLQ, queue.EPOCH_KEY, queue.GENERATION,
+            queue.generation_key(1),
+        ):
+            self.addCleanup(client.delete, key)
+        return queue
+
+    def test_bootstrap_adopts_existing_legacy_counter(self):
+        suffix = uuid.uuid4().hex
+        stream = "evoagent:test:epoch-stream:" + suffix
+        prefix = "evoagent:delivery:" + hashlib.sha256(
+            stream.encode("utf-8")
+        ).hexdigest()[:16]
+        client = __import__("redis").Redis.from_url(
+            redis_url(), decode_responses=True,
+        )
+        self.addCleanup(client.close)
+        self.addCleanup(client.delete, prefix + ":epoch", prefix + ":generation")
+        client.set(prefix + ":generation", "5")
+        queue = self.make_queue(epoch=0, bootstrap=True, suffix=suffix)
+        self.assertTrue(queue.coordination_ready)
+        item = {
+            "message_id": "legacy-" + suffix,
+            "payload": {"task_id": "legacy-" + suffix, "tenant_id": "integration"},
+        }
+        with queue._delivery_claim(item) as claim:
+            self.assertEqual("claimed", claim["status"])
+            self.assertEqual(6, claim["generation"])
+
+    def test_missing_counter_after_initialization_is_unavailable(self):
+        queue = self.make_queue(epoch=0, bootstrap=True)
+        self.assertTrue(queue.coordination_ready)
+        queue._redis.delete(queue.GENERATION)
+        item = {
+            "message_id": "missing-" + uuid.uuid4().hex,
+            "payload": {"task_id": "missing", "tenant_id": "integration"},
+        }
+        with queue._delivery_claim(item) as claim:
+            self.assertEqual("counter_unavailable", claim["status"])
+        self.assertFalse(queue.coordination_ready)
+        self.assertFalse(queue.health_check())
+        lock = queue._prefix + ":lock:" + queue._delivery_key(item)
+        self.assertIsNone(queue._redis.get(lock))
+
+    def test_corrupt_generation_is_unavailable(self):
+        queue = self.make_queue(epoch=0, bootstrap=True)
+        queue._redis.set(queue.GENERATION, "not-an-integer")
+        item = {
+            "message_id": "corrupt-" + uuid.uuid4().hex,
+            "payload": {"task_id": "corrupt", "tenant_id": "integration"},
+        }
+        with queue._delivery_claim(item) as claim:
+            self.assertEqual("counter_unavailable", claim["status"])
+        self.assertFalse(queue.coordination_ready)
+        self.assertFalse(queue.health_check())
+
+    def test_new_epoch_initializes_and_old_epoch_claim_is_rejected(self):
+        suffix = uuid.uuid4().hex
+        old = self.make_queue(epoch=0, bootstrap=True, suffix=suffix)
+        new = self.make_queue(epoch=1, bootstrap=False, suffix=suffix)
+        self.assertTrue(new.coordination_ready)
+        self.assertEqual("1", old._redis.get(old.EPOCH_KEY))
+        self.assertEqual("0", old._redis.get(old.generation_key(1)))
+        old_item = {
+            "message_id": "old-epoch-" + uuid.uuid4().hex,
+            "payload": {"task_id": "old-epoch", "tenant_id": "integration"},
+        }
+        with old._delivery_claim(old_item) as claim:
+            self.assertEqual("stale_epoch", claim["status"])
+        new_item = {
+            "message_id": "new-epoch-" + uuid.uuid4().hex,
+            "payload": {"task_id": "new-epoch", "tenant_id": "integration"},
+        }
+        with new._delivery_claim(new_item) as claim:
+            self.assertEqual("claimed", claim["status"])
+            self.assertEqual(1, claim["generation"])
+
+    def test_existing_epoch_row_with_missing_redis_keys_is_unavailable(self):
+        queue = self.make_queue(epoch=0, bootstrap=False)
+        self.assertFalse(queue.coordination_ready)
+        self.assertFalse(queue.health_check())
+        item = {
+            "message_id": "startup-" + uuid.uuid4().hex,
+            "payload": {"task_id": "startup", "tenant_id": "integration"},
+        }
+        with queue._delivery_claim(item) as claim:
+            self.assertEqual("coordination_unavailable", claim["status"])
+        lock = queue._prefix + ":lock:" + queue._delivery_key(item)
+        self.assertIsNone(queue._redis.get(lock))
 
 
 @unittest.skipUnless(os.getenv("EVOAGENT_TEST_REDIS_URL"), "set EVOAGENT_TEST_REDIS_URL to run Redis integration")
@@ -201,6 +322,7 @@ class RedisDeliveryIntegrationTests(unittest.TestCase):
             queue = ReclaimQueue(
                 lambda payload: delivered.set(), workers=1,
                 redis_url=redis_url(), lease_seconds=.1,
+                delivery_epoch=0, bootstrap_delivery_epoch=True,
             )
             try:
                 self.assertTrue(delivered.wait(10))
@@ -210,6 +332,7 @@ class RedisDeliveryIntegrationTests(unittest.TestCase):
                 ))
             finally:
                 queue.close(timeout=5)
+                queue._redis.delete(queue.EPOCH_KEY, queue.GENERATION)
         finally:
             client.delete(stream, dlq)
             client.close()
@@ -239,8 +362,10 @@ class RedisDeliveryIntegrationTests(unittest.TestCase):
         queue = ReclaimQueue(
             lambda payload: delivered.append(payload["task_id"]),
             workers=1, redis_url=redis_url(), lease_seconds=60,
+            delivery_epoch=0, bootstrap_delivery_epoch=True,
         )
         self.addCleanup(queue.close, timeout=5)
+        self.addCleanup(client.delete, queue.EPOCH_KEY, queue.GENERATION)
         self.assertTrue(wait_until(lambda: client.xpending(stream, group)["pending"] == 20))
         self.assertEqual([f"{suffix}:20"], delivered)
         pending = client.xpending_range(stream, group, "-", "+", 21)

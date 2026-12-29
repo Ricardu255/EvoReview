@@ -7,7 +7,10 @@ import types
 import unittest
 from unittest.mock import MagicMock, patch
 
-from evoagent.adapters.task_queue import DeliveryBusy, TaskQueue
+from evoagent.adapters.task_queue import (
+    DeliveryBusy, TaskQueue, RESULT_COMPLETED, RESULT_DEAD_LETTERED,
+    RESULT_RETRY_QUEUED,
+)
 from evoagent.errors import PermanentTaskError, TaskCancelled
 
 
@@ -68,7 +71,7 @@ class RedisConstructionTests(QueueTestCase):
     def test_busygroup_is_tolerated_and_backend_is_reported(self):
         with patch.dict(sys.modules, {"redis": self.fake_module("BUSYGROUP exists")}):
             queue = TaskQueue(lambda payload: None, workers=1,
-                              redis_url="redis://fake/0")
+                              redis_url="redis://fake/0", delivery_epoch=0)
         self.assertEqual("redis-streams", queue.backend)
         queue.close(wait=False)
 
@@ -76,7 +79,7 @@ class RedisConstructionTests(QueueTestCase):
         with patch.dict(sys.modules, {"redis": self.fake_module("ERR denied")}):
             with self.assertRaises(Exception) as caught:
                 TaskQueue(lambda payload: None, workers=1,
-                          redis_url="redis://fake/0")
+                          redis_url="redis://fake/0", delivery_epoch=0)
         self.assertIn("denied", str(caught.exception))
 
 
@@ -139,7 +142,7 @@ class DeliveryOwnershipTests(QueueTestCase):
                     pass
             queue._mark_completed(claim)
         with queue._delivery_claim(item) as cached:
-            self.assertIsNone(cached)
+            self.assertEqual("done", cached["status"])
 
     def test_owned_delivery_handles_each_outcome(self):
         queue = self.memory_queue()
@@ -149,21 +152,21 @@ class DeliveryOwnershipTests(QueueTestCase):
             queue.handler = handler
             return queue._deliver_owned(envelope(), claim)
 
-        self.assertTrue(deliver(lambda payload: None))
+        self.assertEqual(RESULT_COMPLETED, deliver(lambda payload: None).status)
 
         with self.assertRaises(DeliveryBusy):
             deliver(lambda payload: (_ for _ in ()).throw(DeliveryBusy("busy")))
 
-        self.assertTrue(deliver(
+        self.assertEqual(RESULT_COMPLETED, deliver(
             lambda payload: (_ for _ in ()).throw(TaskCancelled("cancelled"))
-        ))
+        ).status)
         self.assertEqual([], queue.dead_letters())
 
         dead = []
         queue.on_dead_letter = lambda payload, error: dead.append(error)
-        self.assertFalse(deliver(
+        self.assertEqual(RESULT_DEAD_LETTERED, deliver(
             lambda payload: (_ for _ in ()).throw(PermanentTaskError("permanent"))
-        ))
+        ).status)
         self.assertEqual(["permanent"], dead)
         self.assertEqual(1, len(queue.dead_letters()))
 
@@ -185,12 +188,18 @@ class DeliveryOwnershipTests(QueueTestCase):
 
         queue.handler = handler
         with patch("evoagent.adapters.task_queue.threading.Timer", Timer):
-            self.assertFalse(queue._deliver_owned(envelope(attempt=0), {"key": "k1"}))
+            self.assertEqual(
+                RESULT_RETRY_QUEUED,
+                queue._deliver_owned(envelope(attempt=0), {"key": "k1"}).status,
+            )
         self.assertEqual(1, len(timers))
         self.assertGreater(timers[0].delay, 0)
         self.assertEqual(1, timers[0].args[0]["attempt"])
 
-        self.assertFalse(queue._deliver_owned(envelope(attempt=1), {"key": "k2"}))
+        self.assertEqual(
+            RESULT_DEAD_LETTERED,
+            queue._deliver_owned(envelope(attempt=1), {"key": "k2"}).status,
+        )
         self.assertEqual(1, len(queue.dead_letters()))
         self.assertIn("transient", queue.dead_letters()[0]["error"])
 
@@ -262,17 +271,37 @@ class _RedisDouble:
         return True
 
     def eval(self, script, count, *args):
-        if self.eval_raises:
-            raise RuntimeError("redis down")
+        keys, values = args[:count], args[count:]
+        if script == TaskQueue.INIT_EPOCH:
+            return "ready"
+        if script == TaskQueue.CLAIM_DELIVERY:
+            if keys[1] in self.values:
+                return ["done"]
+            if keys[0] in self.values:
+                return ["busy"]
+            self.values[keys[0]] = values[0]
+            return ["claimed", "1"]
         if script == TaskQueue.RENEW_LOCK:
+            if self.eval_raises:
+                raise RuntimeError("redis down")
             self.renewed.set()
             return self.renew_result
         if script == TaskQueue.RELEASE_LOCK:
             if self.release_raises:
                 raise RuntimeError("release failed")
             return 1
-        if script == TaskQueue.COMPLETE:
+        if script == TaskQueue.COMPLETE_ACK:
             return self.complete_result
+        if script == TaskQueue.ACK_OWNED:
+            return 1
+        if script == TaskQueue.ACK_DONE_DUPLICATE:
+            return 1
+        if script == TaskQueue.REQUEUE_ACK:
+            self.envelopes.append(json.loads(values[4]))
+            return 1
+        if script == TaskQueue.DEADLETTER:
+            self.dlq.append(json.loads(values[2]))
+            return 1
         raise AssertionError("unexpected script")
 
     def xclaim(self, *args, **kwargs):
@@ -335,7 +364,7 @@ class RedisClaimTests(QueueTestCase):
         item = envelope()
         redis.values["evoagent:delivery:done:" + queue._delivery_key(item)] = "1"
         with queue._delivery_claim(item) as claim:
-            self.assertIsNone(claim)
+            self.assertEqual("done", claim["status"])
 
     def test_lock_contention_raises_delivery_busy(self):
         redis = _RedisDouble()
@@ -355,8 +384,7 @@ class RedisClaimTests(QueueTestCase):
                 time.sleep(.01)
             self.assertTrue(claim["lost"].is_set())
         self.assertEqual([], redis.claims)
-        with self.assertRaises(DeliveryBusy):
-            queue._mark_completed(claim)
+        self.assertFalse(queue._complete_delivery(claim, "1-0"))
 
     def test_healthy_renewal_reclaims_the_stream_entry(self):
         redis = _RedisDouble()
@@ -385,11 +413,8 @@ class RedisClaimTests(QueueTestCase):
         redis = _RedisDouble()
         redis.complete_result = 0
         queue = self.redis_queue(redis)
-        with self.assertRaises(DeliveryBusy):
-            queue._mark_completed({
-                "lost": threading.Event(), "lock_key": "l", "done_key": "d",
-                "token": "t",
-            })
+        with queue._delivery_claim(envelope(), "1-0") as claim:
+            self.assertFalse(queue._complete_delivery(claim, "1-0"))
 
 
 class RedisWorkerTests(QueueTestCase):

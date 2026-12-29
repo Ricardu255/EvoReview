@@ -67,7 +67,12 @@ class ServiceContainer:
     ) -> TaskQueue:
         """Create the queue after the service callbacks exist."""
         settings = self.settings
-        return TaskQueue(
+        delivery_epoch = None
+        bootstrap_epoch = False
+        if settings.redis_url:
+            bootstrap_epoch = not self.store.queue_delivery_epoch_initialized()
+            delivery_epoch = self.store.queue_delivery_epoch()
+        queue = TaskQueue(
             process,
             settings.async_workers,
             settings.redis_url,
@@ -76,7 +81,15 @@ class ServiceContainer:
             dead_letter,
             stream_maxlen=settings.queue_stream_maxlen,
             dlq_maxlen=settings.queue_dlq_maxlen,
+            delivery_epoch=delivery_epoch,
+            bootstrap_delivery_epoch=bootstrap_epoch,
         )
+        # Redis keys are initialized before the durable marker row: a crash
+        # after the keys and before this insert is completed idempotently on
+        # the next start (the row is still absent but the keys are valid).
+        if settings.redis_url and bootstrap_epoch and queue.coordination_ready:
+            self.store.initialize_queue_delivery_epoch()
+        return queue
 
 
 def _parse_repository_roots(settings: Settings) -> Dict[str, Dict[str, str]]:

@@ -9,12 +9,21 @@ from .rows import decode_json
 class FailureStoreMixin:
     def record_failure_case(
         self, task_id: str, category: str, payload: Dict[str, Any],
+        execution_token: Optional[str] = None,
     ) -> None:
-        with self._write() as conn:
-            conn.execute(self._sql(
-                "INSERT INTO failure_cases(task_id,category,payload_json,created_at) "
-                "VALUES (?,?,?::jsonb,?)"
-            ), (task_id, category, json.dumps(payload, ensure_ascii=False), utc_now()))
+        if execution_token is None:
+            with self._write() as conn:
+                self._write_failure_case(conn, task_id, category, payload)
+            return
+        with self._transaction(write=True) as conn:
+            self._require_execution_owner(conn, task_id, execution_token)
+            self._write_failure_case(conn, task_id, category, payload)
+
+    def _write_failure_case(self, conn, task_id, category, payload):
+        conn.execute(self._sql(
+            "INSERT INTO failure_cases(task_id,category,payload_json,created_at) "
+            "VALUES (?,?,?::jsonb,?)"
+        ), (task_id, category, json.dumps(payload, ensure_ascii=False), utc_now()))
 
     def _failure_case_rows(self, rows):
         values = []

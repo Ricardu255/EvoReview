@@ -6,6 +6,7 @@ from typing import Any, Dict, Optional, Protocol, runtime_checkable
 class FailureStorePort(Protocol):
     def record_failure_case(
         self, task_id: str, category: str, payload: Dict[str, Any],
+        execution_token: Optional[str] = None,
     ) -> None:
         ...
 

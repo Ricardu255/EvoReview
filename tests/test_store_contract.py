@@ -14,9 +14,11 @@ import unittest
 import uuid
 
 from evoagent.domain.models import ReviewReport, TaskState, TraceEvent
+from evoagent.errors import ExecutionOwnershipLost
 from evoagent.adapters.stores.sqlite.store import TaskStore
 from evoagent.time_utils import utc_now
 from evoagent.ports.stores import StoreProtocol
+from evoagent.ports.execution import CLAIMED, GENERATION_CONFLICT, STALE_EPOCH
 
 DATABASE_URL = os.environ.get("EVOAGENT_TEST_DATABASE_URL", "")
 EXPIRED = "2020-01-01T00:00:00+00:00"
@@ -721,6 +723,126 @@ class StoreContract:
     def test_expired_github_setup_state_is_rejected(self):
         self.store.save_github_setup_state("hash-old", "tenant-a", time.time() - 60)
         self.assertIsNone(self.store.consume_github_setup_state("hash-old"))
+
+    def test_execution_ownership_generation_and_required_unowned(self):
+        run = _uid()
+        tenant = "owner-tenant-%s" % run
+        task = "owner-task-%s" % run
+        self.store.create(task, "org/a", 1, {"review_engine": "batched-v1"}, tenant)
+        self.assertEqual(
+            CLAIMED, self.store.claim_execution(task, tenant, "gen-1", generation=1).status,
+        )
+        self.assertEqual(
+            CLAIMED, self.store.claim_execution(task, tenant, "gen-2", generation=2).status,
+        )
+        self.assertEqual(
+            GENERATION_CONFLICT,
+            self.store.claim_execution(task, tenant, "stale-1", generation=1).status,
+        )
+        self.assertEqual(
+            GENERATION_CONFLICT,
+            self.store.claim_execution(task, tenant, "same-2", generation=2).status,
+        )
+        self.assertTrue(self.store.execution_owned(task, "gen-2"))
+        self.assertFalse(self.store.execution_owned(task, "gen-1"))
+        self.assertFalse(self.store.execution_owned(task, None))
+        with self.assertRaises(ExecutionOwnershipLost):
+            self.store.save_checkpoint(
+                task, "stale-checkpoint", {"bad": True}, execution_token="gen-1",
+            )
+        with self.assertRaises(ExecutionOwnershipLost):
+            self.store.fail(
+                task, "unowned write", _trace(1, TaskState.FAILED),
+                require_unowned=True,
+            )
+        self.assertEqual("PENDING", self.store.get(task, tenant)["state"])
+        self.store.fail(
+            task, "owned failure", _trace(2, TaskState.FAILED),
+            execution_token="gen-2",
+        )
+        self.assertEqual("FAILED", self.store.get(task, tenant)["state"])
+        self.assertTrue(self.store.execution_owned(task, "gen-2"))
+
+        unowned = "unclaimed-task-%s" % run
+        self.store.create(unowned, "org/a", 1, {}, tenant)
+        self.assertTrue(self.store.execution_owned(unowned, None))
+        self.store.fail(
+            unowned, "never claimed failure", _trace(1, TaskState.FAILED),
+            require_unowned=True,
+        )
+        self.assertEqual("FAILED", self.store.get(unowned, tenant)["state"])
+        # token=None means "there is no current owner", which stays true after
+        # the unowned failure write (no owner row was created).
+        self.assertTrue(self.store.execution_owned(unowned, None))
+
+    def test_queue_epoch_switches_execution_credentials(self):
+        run = _uid()
+        tenant = "epoch-tenant-%s" % run
+        task = "epoch-task-%s" % run
+        self.store.create(task, "org/a", 1, {}, tenant)
+        self.assertEqual(0, self.store.queue_delivery_epoch())
+        self.assertFalse(self.store.queue_delivery_epoch_initialized())
+        self.assertEqual(0, self.store.initialize_queue_delivery_epoch())
+        self.assertTrue(self.store.queue_delivery_epoch_initialized())
+        self.assertEqual(
+            CLAIMED,
+            self.store.claim_execution(
+                task, tenant, "old-A", generation=100, epoch=0,
+            ).status,
+        )
+        self.assertEqual(1, self.store.advance_queue_delivery_epoch())
+        self.assertEqual(1, self.store.queue_delivery_epoch())
+        # The old token is unusable as soon as the epoch switches, even before
+        # a new owner has claimed the task.
+        with self.assertRaises(ExecutionOwnershipLost):
+            self.store.save_checkpoint(
+                task, "old-epoch", {"bad": True}, execution_token="old-A",
+            )
+        self.assertFalse(self.store.execution_owned(task, "old-A"))
+        self.assertEqual(
+            CLAIMED,
+            self.store.claim_execution(
+                task, tenant, "B", generation=1, epoch=1,
+            ).status,
+        )
+        self.assertTrue(self.store.execution_owned(task, "B"))
+        self.assertEqual(
+            STALE_EPOCH,
+            self.store.claim_execution(
+                task, tenant, "old-A-late", generation=999, epoch=0,
+            ).status,
+        )
+        self.assertEqual(
+            GENERATION_CONFLICT,
+            self.store.claim_execution(
+                task, tenant, "B-equal", generation=1, epoch=1,
+            ).status,
+        )
+        self.assertEqual(
+            STALE_EPOCH,
+            self.store.claim_execution(
+                task, tenant, "missing-epoch", generation=1000,
+            ).status,
+        )
+        # Repeated recovery advances again and invalidates the prior epoch's
+        # token before the next owner claims.
+        self.assertEqual(2, self.store.advance_queue_delivery_epoch())
+        with self.assertRaises(ExecutionOwnershipLost):
+            self.store.save_checkpoint(
+                task, "old-epoch-1", {"bad": True}, execution_token="B",
+            )
+        self.assertEqual(
+            CLAIMED,
+            self.store.claim_execution(
+                task, tenant, "B2", generation=1, epoch=2,
+            ).status,
+        )
+        self.assertEqual(
+            STALE_EPOCH,
+            self.store.claim_execution(
+                task, tenant, "late-epoch-1", generation=999, epoch=1,
+            ).status,
+        )
 
 
 class InMemoryStoreTests(unittest.TestCase):

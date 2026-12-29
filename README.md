@@ -361,6 +361,22 @@ Tasks pin their actual prompt version at creation. Canary tasks execute the cand
 
 Redis delivery renews ownership, backs off before requeueing a failed task, and deduplicates successful logical deliveries for 24 hours. The stream and dead-letter stream are trimmed to `EVOAGENT_QUEUE_STREAM_MAXLEN` and `EVOAGENT_QUEUE_DLQ_MAXLEN`. Delivery remains at least once after outages or expiration of that window; external side effects should retain their own idempotency keys. Cancelling a task ends its delivery without retries, dead letters, or alerts.
 
+### Redis delivery recovery
+
+Messages rejected before a database claim, including repository mismatches, can enter the dead-letter stream without failing the referenced task. A valid delivery that exhausts its claim attempts can still fail an unowned task in the same round and epoch.
+
+If a Redis worker loses its lease after saving a successful review, a redelivery can publish the pending summary from the stored report when automatic comments are enabled. Only the current round is eligible. Old reports without a pending marker are left alone. If GitHub accepts a comment before the marker is cleared, a retry uses the same PR marker to update the summary. GitHub and the database do not commit atomically. After comment retries are exhausted, use manual redelivery.
+
+Use one database per queue. Stop producers and **all** workers, including embedded API workers, before upgrading, recovering or rolling back. Never mix worker versions. Back up both stores and verify the stream, consumer group, pending IDs and completion markers. Restore missing stream data from backup first. An epoch change only repairs coordination metadata.
+
+Use the configured Store and Redis client from an offline maintenance session. Check that both point to the same deployment. Read `n = store.queue_delivery_epoch()` and verify the stored value against the incident record. For the default queue, import `TaskQueue` from `evoagent.adapters.task_queue`. For a custom stream, use its queue subclass.
+
+- If the Redis epoch marker matches `n` but the counter is missing or invalid, reserve a new epoch with `store.advance_queue_delivery_epoch(expected_epoch=n)`. The next startup initializes the new counter.
+- If the marker itself is missing, call `TaskQueue.recover_missing_epoch(store, client, expected_epoch=n)` with a Redis client configured with `decode_responses=True`. This reserves a fresh database epoch and creates both Redis keys only if both are absent.
+- If interrupted, keep workers stopped and recheck both stores. After a database-only commit with the marker still missing, repeat recovery using the newly verified epoch. Never reset an existing counter. If the marker is behind, inspect the reserved epoch and its counter before restarting. Investigate conflicting or malformed metadata offline.
+
+Restart one worker first. Verify queue readiness, pending delivery recovery and the absence of duplicate side effects before resuming traffic. Known lease loss stops subsequent guarded writes. Already-started external calls can still finish. Before rollback to a version without epochs, drain outstanding work and verify its counter can safely resume. Keep workers stopped if this cannot be established.
+
 ## Architecture
 
 ```text

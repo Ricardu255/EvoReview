@@ -22,27 +22,54 @@ class SqliteTaskStoreMixin(TaskLifecycleMixin):
                  json.dumps(payload), now, now, tenant_id),
             )
 
-    def succeed(self, task_id: str, report: ReviewReport, event: TraceEvent) -> None:
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                "UPDATE tasks SET state = ?, report_json = ?, updated_at = ? WHERE id = ?",
-                (TaskState.SUCCESS.value, json.dumps(report.to_dict(), ensure_ascii=False), event.created_at, task_id),
-            )
-            conn.execute(
-                "INSERT INTO trace_events(task_id, step, state, message, created_at) VALUES (?, ?, ?, ?, ?)",
-                (task_id, event.step, event.state.value, event.message, event.created_at),
-            )
+    @staticmethod
+    def _write_succeed(conn, task_id, report, event):
+        conn.execute(
+            "UPDATE tasks SET state = ?, report_json = ?, updated_at = ? WHERE id = ?",
+            (TaskState.SUCCESS.value, json.dumps(report.to_dict(), ensure_ascii=False), event.created_at, task_id),
+        )
+        conn.execute(
+            "INSERT INTO trace_events(task_id, step, state, message, created_at) VALUES (?, ?, ?, ?, ?)",
+            (task_id, event.step, event.state.value, event.message, event.created_at),
+        )
 
-    def fail(self, task_id: str, error: str, event: TraceEvent) -> None:
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                "UPDATE tasks SET state = ?, error = ?, updated_at = ? WHERE id = ?",
-                (TaskState.FAILED.value, error[:2000], event.created_at, task_id),
-            )
-            conn.execute(
-                "INSERT INTO trace_events(task_id, step, state, message, created_at) VALUES (?, ?, ?, ?, ?)",
-                (task_id, event.step, event.state.value, event.message, event.created_at),
-            )
+    def succeed(
+        self, task_id: str, report: ReviewReport, event: TraceEvent,
+        execution_token: Optional[str] = None,
+    ) -> None:
+        if execution_token is None:
+            with self._lock, self._connect() as conn:
+                self._write_succeed(conn, task_id, report, event)
+            return
+        with self._transaction(write=True) as conn:
+            self._require_execution_owner(conn, task_id, execution_token)
+            self._write_succeed(conn, task_id, report, event)
+
+    @staticmethod
+    def _write_fail(conn, task_id, error, event):
+        conn.execute(
+            "UPDATE tasks SET state = ?, error = ?, updated_at = ? WHERE id = ?",
+            (TaskState.FAILED.value, error[:2000], event.created_at, task_id),
+        )
+        conn.execute(
+            "INSERT INTO trace_events(task_id, step, state, message, created_at) VALUES (?, ?, ?, ?, ?)",
+            (task_id, event.step, event.state.value, event.message, event.created_at),
+        )
+
+    def fail(
+        self, task_id: str, error: str, event: TraceEvent,
+        execution_token: Optional[str] = None, require_unowned: bool = False,
+    ) -> None:
+        if execution_token is None and not require_unowned:
+            with self._lock, self._connect() as conn:
+                self._write_fail(conn, task_id, error, event)
+            return
+        with self._transaction(write=True) as conn:
+            if execution_token is not None:
+                self._require_execution_owner(conn, task_id, execution_token)
+            else:
+                self._require_no_execution_owner(conn, task_id)
+            self._write_fail(conn, task_id, error, event)
 
     def get(self, task_id: str, tenant_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:
@@ -106,18 +133,31 @@ class SqliteTaskStoreMixin(TaskLifecycleMixin):
                  json.dumps(message.get("content", {}), ensure_ascii=False), utc_now()),
             )
 
+    @staticmethod
+    def _write_checkpoint(task_id, node, state, status, attempt, error, conn):
+        conn.execute(
+            "INSERT INTO checkpoints(task_id,node,status,attempt,state_json,error,updated_at) "
+            "VALUES (?,?,?,?,?,?,?) ON CONFLICT(task_id,node) DO UPDATE SET "
+            "status=excluded.status,attempt=excluded.attempt,state_json=excluded.state_json,"
+            "error=excluded.error,updated_at=excluded.updated_at",
+            (task_id, node, status, attempt, json.dumps(state, ensure_ascii=False),
+             error[:2000] or None, utc_now()),
+        )
+
     def save_checkpoint(
         self, task_id: str, node: str, state: Dict[str, Any], status: str = "completed",
-        attempt: int = 1, error: str = "",
+        attempt: int = 1, error: str = "", execution_token: Optional[str] = None,
     ) -> None:
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                "INSERT INTO checkpoints(task_id,node,status,attempt,state_json,error,updated_at) "
-                "VALUES (?,?,?,?,?,?,?) ON CONFLICT(task_id,node) DO UPDATE SET "
-                "status=excluded.status,attempt=excluded.attempt,state_json=excluded.state_json,"
-                "error=excluded.error,updated_at=excluded.updated_at",
-                (task_id, node, status, attempt, json.dumps(state, ensure_ascii=False),
-                 error[:2000] or None, utc_now()),
+        if execution_token is None:
+            with self._lock, self._connect() as conn:
+                self._write_checkpoint(
+                    task_id, node, state, status, attempt, error, conn,
+                )
+            return
+        with self._transaction(write=True) as conn:
+            self._require_execution_owner(conn, task_id, execution_token)
+            self._write_checkpoint(
+                task_id, node, state, status, attempt, error, conn,
             )
 
     def load_checkpoints(self, task_id: str) -> Dict[str, Dict[str, Any]]:
@@ -133,26 +173,49 @@ class SqliteTaskStoreMixin(TaskLifecycleMixin):
             result[item.pop("node")] = item
         return result
 
-    def save_task_payload(self, task_id: str, diff: str) -> None:
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO task_payloads(task_id,diff,created_at) VALUES (?,?,?)",
-                (task_id, diff, utc_now()),
-            )
+    def save_task_payload(
+        self, task_id: str, diff: str, execution_token: Optional[str] = None,
+    ) -> None:
+        if execution_token is None:
+            with self._lock, self._connect() as conn:
+                self._write_task_payload(conn, task_id, diff)
+            return
+        with self._transaction(write=True) as conn:
+            self._require_execution_owner(conn, task_id, execution_token)
+            self._write_task_payload(conn, task_id, diff)
 
-    def update_task_input(self, task_id: str, updates: Dict[str, Any]) -> None:
-        with self._lock, self._connect() as conn:
-            row = conn.execute(
-                "SELECT input_json FROM tasks WHERE id=?", (task_id,)
-            ).fetchone()
-            if not row:
-                raise ValueError("task not found")
-            value = json.loads(row["input_json"])
-            value.update(updates)
-            conn.execute(
-                "UPDATE tasks SET input_json=?,updated_at=? WHERE id=?",
-                (json.dumps(value, ensure_ascii=False), utc_now(), task_id),
-            )
+    @staticmethod
+    def _write_task_payload(conn, task_id, diff):
+        conn.execute(
+            "INSERT OR REPLACE INTO task_payloads(task_id,diff,created_at) VALUES (?,?,?)",
+            (task_id, diff, utc_now()),
+        )
+
+    def update_task_input(
+        self, task_id: str, updates: Dict[str, Any],
+        execution_token: Optional[str] = None,
+    ) -> None:
+        if execution_token is None:
+            with self._lock, self._connect() as conn:
+                self._write_task_input(conn, task_id, updates)
+            return
+        with self._transaction(write=True) as conn:
+            self._require_execution_owner(conn, task_id, execution_token)
+            self._write_task_input(conn, task_id, updates)
+
+    @staticmethod
+    def _write_task_input(conn, task_id, updates):
+        row = conn.execute(
+            "SELECT input_json FROM tasks WHERE id=?", (task_id,)
+        ).fetchone()
+        if not row:
+            raise ValueError("task not found")
+        value = json.loads(row["input_json"])
+        value.update(updates)
+        conn.execute(
+            "UPDATE tasks SET input_json=?,updated_at=? WHERE id=?",
+            (json.dumps(value, ensure_ascii=False), utc_now(), task_id),
+        )
 
     def get_task_payload(self, task_id: str) -> Optional[str]:
         with self._connect() as conn:
@@ -184,16 +247,28 @@ class SqliteTaskStoreMixin(TaskLifecycleMixin):
             ).fetchall()
         return [row["id"] for row in rows]
 
-    def cancel(self, task_id: str, event: TraceEvent) -> None:
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                "UPDATE tasks SET state=?,updated_at=? WHERE id=?",
-                (TaskState.CANCELLED.value, event.created_at, task_id),
-            )
-            conn.execute(
-                "INSERT INTO trace_events(task_id,step,state,message,created_at) VALUES (?,?,?,?,?)",
-                (task_id, event.step, event.state.value, event.message, event.created_at),
-            )
+    def cancel(
+        self, task_id: str, event: TraceEvent,
+        execution_token: Optional[str] = None,
+    ) -> None:
+        if execution_token is None:
+            with self._lock, self._connect() as conn:
+                self._write_cancel(conn, task_id, event)
+            return
+        with self._transaction(write=True) as conn:
+            self._require_execution_owner(conn, task_id, execution_token)
+            self._write_cancel(conn, task_id, event)
+
+    @staticmethod
+    def _write_cancel(conn, task_id, event):
+        conn.execute(
+            "UPDATE tasks SET state=?,updated_at=? WHERE id=?",
+            (TaskState.CANCELLED.value, event.created_at, task_id),
+        )
+        conn.execute(
+            "INSERT INTO trace_events(task_id,step,state,message,created_at) VALUES (?,?,?,?,?)",
+            (task_id, event.step, event.state.value, event.message, event.created_at),
+        )
 
     def purge_expired_task_data(self, before: str, limit: int = 1000) -> Dict[str, int]:
         limit = max(1, min(int(limit), 5000))
