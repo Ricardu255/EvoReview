@@ -9,6 +9,10 @@ class TaskCancelled(RuntimeError):
     """A task was cancelled on purpose; delivery must not retry or alert."""
 
 
+class ExecutionOwnershipLost(RuntimeError):
+    """A worker tried to mutate a task after another worker took ownership."""
+
+
 class ModelNotConfigured(RuntimeError):
     """The requested review path needs a model, but none is configured."""
 

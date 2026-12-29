@@ -1,4 +1,5 @@
-"""Durable task delivery with ACK, leases, retry backoff and a dead-letter queue."""
+"""Durable task delivery with leases, epoch/generation, retry and dead letters."""
+from dataclasses import dataclass
 import json
 import hashlib
 from collections import OrderedDict
@@ -12,10 +13,35 @@ import time
 import uuid
 from typing import Any, Callable, Dict, Optional
 
-from ..errors import PermanentTaskError, TaskCancelled
+from ..errors import ExecutionOwnershipLost, PermanentTaskError, TaskCancelled
+from ..ports.execution import (
+    OUTCOME_COMPLETED, OUTCOME_DEFERRED, OUTCOME_TERMINAL_NOOP,
+    reset_delivery, set_delivery,
+)
 
 
 logger = logging.getLogger("evoagent")
+
+# Delivery results are explicit; no caller relies on their truthiness.
+RESULT_COMPLETED = "completed"
+RESULT_DUPLICATE_DONE = "duplicate_done"
+RESULT_DEFERRED = "deferred"
+RESULT_LEASE_LOST = "lease_lost"
+RESULT_RETRY_QUEUED = "retry_queued"
+RESULT_DEAD_LETTERED = "dead_lettered"
+RESULT_DEAD_LETTER_PENDING = "dead_letter_pending"
+RESULT_COORDINATION_UNAVAILABLE = "coordination_unavailable"
+RESULT_STALE_EPOCH = "stale_epoch"
+RESULT_COUNTER_UNAVAILABLE = "counter_unavailable"
+
+
+@dataclass(frozen=True)
+class DeliveryResult:
+    status: str
+    reason: str = ""
+
+    def __bool__(self):
+        raise TypeError("DeliveryResult must be checked with its explicit status")
 
 
 class DeliveryBusy(RuntimeError):
@@ -26,15 +52,102 @@ class TaskQueue:
     STREAM = "evoagent:review:stream"
     DLQ = "evoagent:review:dlq"
     GROUP = "evoagent-workers"
+    EPOCH_KEY = "evoagent:delivery:epoch"
+    GENERATION = "evoagent:delivery:generation"
+
     RENEW_LOCK = "if redis.call('get',KEYS[1]) == ARGV[1] then return redis.call('pexpire',KEYS[1],ARGV[2]) else return 0 end"
     RELEASE_LOCK = "if redis.call('get',KEYS[1]) == ARGV[1] then return redis.call('del',KEYS[1]) else return 0 end"
-    COMPLETE = "if redis.call('get',KEYS[1]) == ARGV[1] then redis.call('set',KEYS[2],'1','EX',ARGV[2]); return 1 else return 0 end"
+    ACK_OWNED = (
+        "if redis.call('get',KEYS[1]) ~= ARGV[1] then return 0 end "
+        "if redis.call('get',KEYS[2]) ~= ARGV[2] then return 0 end "
+        "if ARGV[4] == '' then return 1 end "
+        "return redis.call('xack',KEYS[3],ARGV[3],ARGV[4])"
+    )
+    ACK_DONE_DUPLICATE = (
+        "if redis.call('exists',KEYS[1]) == 1 then "
+        "if ARGV[2] ~= '' then return redis.call('xack',KEYS[2],ARGV[1],ARGV[2]) end "
+        "return 1 end return 0"
+    )
+    # Redis INCR accepts canonical signed integers. Check the decimal string
+    # before taking the lease: a Lua error would not roll back SET NX.
+    _COUNTER_CHECK = """
+local function valid(v)
+  return type(v) == 'string' and (v == '0' or v:match('^[1-9]%d*$'))
+      and (#v < 19 or (#v == 19 and v < '9223372036854775807'))
+end
+"""
+    INIT_EPOCH = _COUNTER_CHECK + """
+local marker = redis.pcall('GET', KEYS[1])
+local gen = redis.pcall('GET', KEYS[2])
+local epoch = ARGV[1]
+local fresh = ARGV[2] == '1'
+if not valid(epoch) then return 'unavailable' end
+if marker then
+  if not valid(marker) then return 'unavailable' end
+  if marker == epoch then
+    if gen and valid(gen) then return 'ready' end
+    return 'unavailable'
+  end
+  if #marker < #epoch or (#marker == #epoch and marker < epoch) then
+    if gen and not valid(gen) then return 'unavailable' end
+    if not gen then redis.call('SET', KEYS[2], '0') end
+    redis.call('SET', KEYS[1], epoch)
+    return 'initialized'
+  end
+  return 'stale_epoch'
+end
+if gen then
+  if epoch == '0' and fresh and valid(gen) then
+    redis.call('SET', KEYS[1], '0')
+    return 'ready'
+  end
+  return 'unavailable'
+end
+if fresh and epoch == '0' then
+  redis.call('SET', KEYS[1], epoch)
+  redis.call('SET', KEYS[2], '0')
+  return 'initialized'
+end
+return 'unavailable'
+"""
+    CLAIM_DELIVERY = _COUNTER_CHECK + """
+if redis.call('exists', KEYS[2]) == 1 then return {'done'} end
+local marker = redis.pcall('GET', KEYS[3])
+if not valid(marker) then return {'counter_unavailable'} end
+if marker ~= ARGV[3] then return {'stale_epoch'} end
+if not valid(redis.pcall('GET', KEYS[4])) then return {'counter_unavailable'} end
+if not redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2]) then return {'busy'} end
+redis.call('INCR', KEYS[4])
+return {'claimed', redis.call('GET', KEYS[4])}
+"""
+    COMPLETE_ACK = (
+        "if redis.call('get',KEYS[1]) ~= ARGV[1] then return 0 end "
+        "if redis.call('get',KEYS[3]) ~= ARGV[2] then return 0 end "
+        "redis.call('set',KEYS[2],'1','EX',ARGV[3]) "
+        "if ARGV[5] ~= '' then redis.call('xack',KEYS[4],ARGV[4],ARGV[5]) end "
+        "return 1"
+    )
+    REQUEUE_ACK = (
+        "if redis.call('get',KEYS[1]) ~= ARGV[1] then return 0 end "
+        "if redis.call('get',KEYS[2]) ~= ARGV[2] then return 0 end "
+        "redis.call('xadd',KEYS[3],'*','envelope',ARGV[5]) "
+        "if ARGV[4] ~= '' then redis.call('xack',KEYS[3],ARGV[3],ARGV[4]) end "
+        "return 1"
+    )
+    DEADLETTER = (
+        "if redis.call('get',KEYS[1]) ~= ARGV[1] then return 0 end "
+        "if redis.call('get',KEYS[2]) ~= ARGV[2] then return 0 end "
+        "redis.call('xadd',KEYS[4],'MAXLEN','~',ARGV[4],'*','envelope',ARGV[3]) "
+        "return 1"
+    )
 
     def __init__(
         self, handler: Callable[[Dict[str, Any]], None], workers: int = 2,
         redis_url: str = "", max_attempts: int = 3, lease_seconds: int = 60,
         on_dead_letter: Optional[Callable[[Dict[str, Any], str], None]] = None,
         stream_maxlen: int = 100_000, dlq_maxlen: int = 10_000,
+        delivery_epoch: Optional[int] = None,
+        bootstrap_delivery_epoch: bool = False,
     ):
         self.handler = handler
         self.redis_url = redis_url
@@ -55,11 +168,20 @@ class TaskQueue:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self.consumer = "%s-%s" % (socket.gethostname(), uuid.uuid4().hex[:8])
+        self.delivery_epoch = 0 if delivery_epoch is None else int(delivery_epoch)
+        self.bootstrap_delivery_epoch = bool(bootstrap_delivery_epoch)
+        self._coordination_ready = True
+        self._coordination_error = ""
+        self._prefix = self._delivery_prefix()
+        self.EPOCH_KEY = self._prefix + ":epoch"
+        self.GENERATION = self._prefix + ":generation"
         if redis_url:
             try:
                 import redis
             except ImportError as exc:
                 raise RuntimeError("Redis mode requires: pip install redis") from exc
+            if delivery_epoch is None:
+                raise ValueError("Redis task queue requires delivery_epoch")
             self._redis = redis.Redis.from_url(redis_url, decode_responses=True)
             self._redis.ping()
             try:
@@ -67,6 +189,7 @@ class TaskQueue:
             except redis.ResponseError as exc:
                 if "BUSYGROUP" not in str(exc):
                     raise
+            self._prepare_redis_epoch()
             for _ in range(workers):
                 # Daemon workers let a shutdown timer bound process exit while
                 # a slow handler is still running.
@@ -82,8 +205,74 @@ class TaskQueue:
     def backend(self) -> str:
         return "redis-streams" if self._redis else "memory-acked"
 
+    @property
+    def coordination_ready(self) -> bool:
+        return self._coordination_ready
+
+    @classmethod
+    def _delivery_prefix(cls) -> str:
+        if cls.STREAM == TaskQueue.STREAM:
+            return "evoagent:delivery"
+        return "evoagent:delivery:" + hashlib.sha256(cls.STREAM.encode()).hexdigest()[:16]
+
+    @classmethod
+    def recover_missing_epoch(cls, store, client, *, expected_epoch: int) -> int:
+        """Offline only. Stop all producers and consumers before calling.
+
+        Reserve a new DB epoch before creating Redis keys. If interrupted,
+        read the DB epoch again and reserve a fresh one. Never reset a key.
+        """
+        if type(expected_epoch) is not int or not 0 <= expected_epoch < 2**63 - 2:
+            raise ValueError("invalid expected epoch")
+        prefix = cls._delivery_prefix()
+        marker = prefix + ":epoch"
+        sequence = prefix + ":generation:" + str(expected_epoch + 1)
+        if client.exists(marker, sequence):
+            raise ValueError("existing epoch marker or next sequence; refusing reset")
+        if not any(g["name"] in (cls.GROUP, cls.GROUP.encode())
+                   for g in client.xinfo_groups(cls.STREAM)):
+            raise ValueError("restore the queue and consumer group first")
+        epoch = store.advance_queue_delivery_epoch(expected_epoch=expected_epoch)
+        # MSETNX checks both keys again atomically after the DB commit.
+        if not client.msetnx({marker: str(epoch), sequence: "0"}):
+            raise RuntimeError("coordination changed during recovery; keep workers stopped")
+        return epoch
+
+    def generation_key(self, epoch: int) -> str:
+        if epoch == 0:
+            return self.GENERATION
+        return self.GENERATION + ":" + str(epoch)
+
+    def _coordination_failed(self, reason) -> None:
+        reason = str(reason)
+        if self._coordination_ready or self._coordination_error != reason:
+            logger.error("task queue delivery coordination unavailable: %s", reason)
+        self._coordination_ready = False
+        self._coordination_error = reason
+
+    def _prepare_redis_epoch(self) -> None:
+        key = self.generation_key(self.delivery_epoch)
+        try:
+            result = self._redis.eval(
+                self.INIT_EPOCH, 2, self.EPOCH_KEY, key,
+                str(self.delivery_epoch),
+                "1" if self.bootstrap_delivery_epoch else "0",
+            )
+        except Exception as exc:
+            self._coordination_failed(exc)
+            return
+        if isinstance(result, bytes):
+            result = result.decode("utf-8", "replace")
+        if result in ("ready", "initialized"):
+            self._coordination_ready = True
+            self._coordination_error = ""
+        else:
+            self._coordination_failed(result)
+
     def health_check(self) -> bool:
         """Readiness check for the queue backend."""
+        if not self._coordination_ready:
+            return False
         if not self._redis:
             return True
         try:
@@ -167,21 +356,55 @@ class TaskQueue:
                     if key in self._active:
                         raise DeliveryBusy("delivery is already running")
                     self._active.add(key)
+            if cached:
+                yield {"status": "done", "key": key}
+                return
             try:
-                yield None if cached else {"key": key}
+                yield {
+                    "status": "claimed", "key": key, "token": None,
+                    "epoch": 0, "generation": None,
+                    "lost": threading.Event(), "redis_queue": False,
+                }
             finally:
-                if not cached:
-                    with self._lock:
-                        self._active.discard(key)
+                with self._lock:
+                    self._active.discard(key)
             return
-        lock_key, done_key = "evoagent:delivery:lock:" + key, "evoagent:delivery:done:" + key
-        if self._redis.get(done_key):
-            yield None
+        lock_key = self._prefix + ":lock:" + key
+        done_key = self._prefix + ":done:" + key
+        if not self._coordination_ready:
+            yield {"status": "coordination_unavailable", "key": key}
             return
         token = uuid.uuid4().hex
         lease_ms = max(100, int(self.lease_seconds * 1000))
-        if not self._redis.set(lock_key, token, nx=True, px=lease_ms):
+        try:
+            result = self._redis.eval(
+                self.CLAIM_DELIVERY, 4,
+                lock_key, done_key, self.EPOCH_KEY,
+                self.generation_key(self.delivery_epoch),
+                token, str(lease_ms), str(self.delivery_epoch),
+            )
+        except Exception:
+            raise
+        if isinstance(result, bytes):
+            result = result.decode("utf-8", "replace")
+        if isinstance(result, (list, tuple)):
+            status = str(result[0])
+            generation = int(result[1]) if len(result) > 1 else None
+        else:
+            status, generation = str(result), None
+        if status == "done":
+            yield {"status": "done", "key": key, "done_key": done_key}
+            return
+        if status == "busy":
             raise DeliveryBusy("delivery is owned by another worker")
+        if status in ("counter_unavailable", "stale_epoch"):
+            self._coordination_failed(status)
+            yield {"status": status, "key": key}
+            return
+        if status != "claimed" or generation is None:
+            self._coordination_failed("unexpected claim result: %r" % (result,))
+            yield {"status": "coordination_unavailable", "key": key}
+            return
         stopped, lost = threading.Event(), threading.Event()
 
         def renew():
@@ -199,9 +422,11 @@ class TaskQueue:
         heartbeat = threading.Thread(target=renew, name="evoagent-lease", daemon=True)
         heartbeat.start()
         try:
-            yield None if self._redis.get(done_key) else {
-                "key": key, "lock_key": lock_key, "done_key": done_key,
-                "token": token, "lost": lost,
+            yield {
+                "status": "claimed", "key": key, "lock_key": lock_key,
+                "done_key": done_key, "token": token,
+                "epoch": self.delivery_epoch, "generation": generation,
+                "lost": lost, "redis_queue": True,
             }
         finally:
             stopped.set()
@@ -211,68 +436,163 @@ class TaskQueue:
             except Exception:
                 pass  # An abandoned lock expires; never delete a new owner's lock.
 
+    def _claim_lost(self, claim) -> bool:
+        lost = claim.get("lost") if isinstance(claim, dict) else None
+        return bool(lost is not None and lost.is_set())
+
     def _mark_completed(self, claim):
+        """Memory-cache completion helper (used by unit tests/embedding)."""
         if self._redis:
-            if claim["lost"].is_set() or not self._redis.eval(
-                self.COMPLETE, 2, claim["lock_key"], claim["done_key"], claim["token"], 86400,
-            ):
-                raise DeliveryBusy("delivery lease was lost before completion")
-        else:
-            with self._lock:
-                self._completed[claim["key"]] = time.time() + 86400
-                while len(self._completed) > 10000:
-                    self._completed.popitem(last=False)
+            raise RuntimeError("use _complete_delivery for Redis deliveries")
+        with self._lock:
+            self._completed[claim["key"]] = time.time() + 86400
+            while len(self._completed) > 10000:
+                self._completed.popitem(last=False)
 
-    def _deliver(self, envelope: Dict[str, Any], redis_id: str = "") -> bool:
-        with self._delivery_claim(envelope, redis_id) as claim:
-            if claim is None:
-                return True
-            return self._deliver_owned(envelope, claim)
-
-    def _deliver_owned(self, envelope, claim) -> bool:
-        envelope["attempt"] = int(envelope.get("attempt", 0)) + 1
-        try:
-            self.handler(envelope["payload"])
-        except DeliveryBusy:
-            raise
-        except TaskCancelled:
-            # A cancelled task is a successful no-op for delivery: retrying
-            # would only re-raise the cancellation, and a dead letter would
-            # page an operator for something the user asked for.
-            logger.info(
-                "task %s was cancelled; delivery is complete",
-                (envelope.get("payload") or {}).get("task_id", "unknown"),
-            )
+    def _complete_delivery(self, claim, redis_id: str) -> bool:
+        if self._claim_lost(claim):
+            return False
+        if not self._redis:
             self._mark_completed(claim)
             return True
-        except PermanentTaskError as exc:
-            self._dead_letter(envelope, str(exc))
+        result = self._redis.eval(
+            self.COMPLETE_ACK, 4, claim["lock_key"], claim["done_key"],
+            self.EPOCH_KEY, self.STREAM, claim["token"],
+            str(claim.get("epoch", self.delivery_epoch)), "86400",
+            self.GROUP, redis_id,
+        )
+        return result == 1
+
+    def _ack_owned(self, claim, redis_id: str) -> bool:
+        if self._claim_lost(claim):
             return False
-        except Exception as exc:
-            if envelope["attempt"] >= self.max_attempts:
-                self._dead_letter(envelope, str(exc))
-            elif self._redis:
-                # Back off in the Redis path too; the worker honours
-                # ``retry_after`` before delivering the requeued entry.
-                envelope["retry_after"] = time.time() + self._retry_delay(envelope)
-                self._redis.xadd(
-                    self.STREAM, {"envelope": json.dumps(envelope, ensure_ascii=False)},
-                )
-            else:
-                timer = threading.Timer(
-                    self._retry_delay(envelope), self._submit_memory, args=(envelope,)
-                )
-                timer.daemon = True
-                timer.start()
-            return False
-        self._mark_completed(claim)
-        return True
+        if not self._redis:
+            return True
+        result = self._redis.eval(
+            self.ACK_OWNED, 3, claim["lock_key"], self.EPOCH_KEY, self.STREAM,
+            claim["token"], str(claim.get("epoch", self.delivery_epoch)),
+            self.GROUP, redis_id,
+        )
+        return result == 1
+
+    def _deliver(self, envelope: Dict[str, Any], redis_id: str = "") -> DeliveryResult:
+        with self._delivery_claim(envelope, redis_id) as claim:
+            status = claim.get("status")
+            if status == "done":
+                if self._redis:
+                    self._redis.eval(
+                        self.ACK_DONE_DUPLICATE, 2,
+                        claim.get("done_key", ""), self.STREAM,
+                        self.GROUP, redis_id,
+                    )
+                return DeliveryResult(RESULT_DUPLICATE_DONE)
+            if status in ("counter_unavailable", "stale_epoch"):
+                return DeliveryResult(status)
+            if status != "claimed":
+                return DeliveryResult(RESULT_COORDINATION_UNAVAILABLE, str(status))
+            return self._deliver_owned(envelope, claim, redis_id)
+
+    def _deliver_owned(self, envelope, claim, redis_id: str = "") -> DeliveryResult:
+        envelope["attempt"] = int(envelope.get("attempt", 0)) + 1
+        context = {
+            "generation": claim.get("generation"),
+            "queue_token": claim.get("token"),
+            "epoch": claim.get("epoch"),
+            "execution_token": None,
+            "lost": claim.get("lost"),
+            "outcome": None,
+            "redis_queue": bool(claim.get("redis_queue", bool(self._redis))),
+        }
+        delivery_token = set_delivery(context)
+        try:
+            try:
+                self.handler(envelope["payload"])
+            except DeliveryBusy:
+                raise
+            except TaskCancelled:
+                if not self._complete_delivery(claim, redis_id):
+                    return DeliveryResult(RESULT_LEASE_LOST)
+                return DeliveryResult(RESULT_COMPLETED)
+            except ExecutionOwnershipLost:
+                return DeliveryResult(RESULT_DEFERRED, "execution ownership lost")
+            except PermanentTaskError as exc:
+                if self._claim_lost(claim):
+                    return DeliveryResult(RESULT_LEASE_LOST)
+                return self._handle_dead_letter(claim, envelope, str(exc), redis_id)
+            except Exception as exc:
+                if self._claim_lost(claim):
+                    return DeliveryResult(RESULT_LEASE_LOST)
+                if envelope["attempt"] >= self.max_attempts:
+                    return self._handle_dead_letter(claim, envelope, str(exc), redis_id)
+                return self._handle_retry(claim, envelope, redis_id)
+            if self._claim_lost(claim):
+                return DeliveryResult(RESULT_LEASE_LOST)
+            outcome = context.get("outcome") or OUTCOME_COMPLETED
+            if outcome == OUTCOME_DEFERRED:
+                return DeliveryResult(RESULT_DEFERRED, "handler deferred")
+            if outcome not in {OUTCOME_COMPLETED, OUTCOME_TERMINAL_NOOP}:
+                return DeliveryResult(RESULT_DEFERRED, "unknown handler outcome")
+            if not self._complete_delivery(claim, redis_id):
+                return DeliveryResult(RESULT_LEASE_LOST)
+            return DeliveryResult(RESULT_COMPLETED)
+        finally:
+            reset_delivery(delivery_token)
+
+    def _handle_retry(self, claim, envelope, redis_id: str) -> DeliveryResult:
+        if self._claim_lost(claim):
+            return DeliveryResult(RESULT_LEASE_LOST)
+        envelope["retry_after"] = time.time() + self._retry_delay(envelope)
+        if self._redis:
+            result = self._redis.eval(
+                self.REQUEUE_ACK, 3, claim["lock_key"], self.EPOCH_KEY,
+                self.STREAM, claim["token"],
+                str(claim.get("epoch", self.delivery_epoch)), self.GROUP,
+                redis_id, json.dumps(envelope, ensure_ascii=False),
+            )
+            return DeliveryResult(
+                RESULT_RETRY_QUEUED if result == 1 else RESULT_LEASE_LOST
+            )
+        timer = threading.Timer(
+            self._retry_delay(envelope), self._submit_memory, args=(envelope,)
+        )
+        timer.daemon = True
+        timer.start()
+        return DeliveryResult(RESULT_RETRY_QUEUED)
+
+    def _handle_dead_letter(self, claim, envelope, error: str, redis_id: str) -> DeliveryResult:
+        if self._claim_lost(claim):
+            return DeliveryResult(RESULT_LEASE_LOST)
+        item = {**envelope, "error": error[:2000], "failed_at": time.time()}
+        if self._redis:
+            result = self._redis.eval(
+                self.DEADLETTER, 4, claim["lock_key"], self.EPOCH_KEY,
+                self.STREAM, self.DLQ, claim["token"],
+                str(claim.get("epoch", self.delivery_epoch)),
+                json.dumps(item, ensure_ascii=False), str(self.dlq_maxlen),
+            )
+            if result != 1:
+                return DeliveryResult(RESULT_LEASE_LOST)
+        else:
+            with self._lock:
+                self._memory_dlq.append(item)
+                if len(self._memory_dlq) > self.dlq_maxlen:
+                    del self._memory_dlq[:len(self._memory_dlq) - self.dlq_maxlen]
+        if self.on_dead_letter:
+            try:
+                self.on_dead_letter(envelope.get("payload") or {}, item["error"])
+            except Exception:
+                logger.exception("dead-letter callback failed; delivery stays pending")
+                return DeliveryResult(RESULT_DEAD_LETTER_PENDING, "callback failed")
+        if self._redis:
+            if not self._ack_owned(claim, redis_id):
+                return DeliveryResult(RESULT_LEASE_LOST)
+        return DeliveryResult(RESULT_DEAD_LETTERED)
 
     @staticmethod
     def _retry_delay(envelope: Dict[str, Any]) -> float:
         """Exponential backoff with jitter, capped to keep leases meaningful."""
         attempt = max(1, int(envelope.get("attempt", 1)))
-        return min(2 ** (attempt - 1), 10) + random.uniform(0, 0.5)
+        return min(2 ** (attempt - 1), 10) + random.uniform(0, .5)
 
     def _wait_for_retry(self, envelope: Dict[str, Any]) -> bool:
         """Sleep until ``retry_after``; return False when shutdown interrupts."""
@@ -288,6 +608,9 @@ class TaskQueue:
     def _redis_worker(self) -> None:
         reclaim_cursor = "0-0"
         while not self._stop.is_set():
+            if not self._coordination_ready:
+                self._stop.wait(1.0)
+                continue
             try:
                 reclaim_cursor = self._reclaim_stale(reclaim_cursor)
                 messages = self._redis.xreadgroup(
@@ -312,8 +635,6 @@ class TaskQueue:
                         if not self._wait_for_retry(envelope):
                             return
                         self._deliver(envelope, redis_id)
-                        # ACK only after work completed or was safely requeued/DLQed.
-                        self._redis.xack(self.STREAM, self.GROUP, redis_id)
                         self._maybe_trim()
                     except Exception:
                         # Infrastructure failure: leave pending for lease recovery.
@@ -347,8 +668,6 @@ class TaskQueue:
                 self.STREAM, self.GROUP, self.consumer,
                 min_idle_time=int(self.lease_seconds * 1000), start_id=cursor, count=1,
             )
-            # An empty page can have a continuation when earlier leases are live.
-            # Redis returns 0-0 at the end, starting the next sweep from the head.
             cursor = result[0]
             entries = result[1] if len(result) > 1 else []
             for redis_id, fields in entries:
@@ -362,15 +681,13 @@ class TaskQueue:
                     self._redis.xack(self.STREAM, self.GROUP, redis_id)
                     continue
                 self._deliver(envelope, redis_id)
-                self._redis.xack(self.STREAM, self.GROUP, redis_id)
                 self._maybe_trim()
         except Exception:
-            # A failed delivery stays pending. Keep polling for new work even
-            # when the Redis server does not support XAUTOCLAIM.
             logger.debug("pending delivery reclaim failed", exc_info=True)
         return cursor
 
     def _dead_letter(self, envelope: Dict[str, Any], error: str) -> None:
+        """Direct/manual DLQ write used for malformed entries and replay APIs."""
         item = {**envelope, "error": error[:2000], "failed_at": time.time()}
         if self._redis:
             self._redis.xadd(
@@ -442,8 +759,6 @@ class TaskQueue:
                 try:
                     self._remove_dead_letter(message_id, tenant_id)
                 except Exception:
-                    # The replay has already been enqueued; a stale DLQ entry is
-                    # preferable to reporting a failed replay.
                     logger.exception("failed to remove replayed dead letter %s", message_id)
                 return True
         return False

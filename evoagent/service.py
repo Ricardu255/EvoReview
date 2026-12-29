@@ -215,8 +215,10 @@ class ReviewService:
     def _record_batch_usage(self, tenant_id: str, tokens: int, cost_usd: float) -> None:
         self.quota.record_usage(tenant_id, tokens, cost_usd)
 
-    def _run_batch_review(self, task, diff):
-        return self._batch_review.run(task, diff)
+    def _run_batch_review(self, task, diff, execution_token=None):
+        return self._batch_review.run(
+            task, diff, execution_token=execution_token,
+        )
 
     def _accept_review(self, task_id, tenant_id, actor, revision):
         task = self.store.get(task_id, tenant_id)

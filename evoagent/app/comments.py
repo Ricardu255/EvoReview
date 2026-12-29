@@ -5,6 +5,8 @@ import time
 from typing import Any, Callable, Dict, Optional
 
 from ..domain.report import to_inline_markdown, to_markdown
+from ..ports.execution import delivery_lost
+from ..ports.stores.ownership import OwnedStore
 
 
 logger = logging.getLogger("evoagent")
@@ -31,7 +33,7 @@ class ReviewCommentService:
 
     GitHub availability must not fail (and re-run) an otherwise successful
     review, but a transient outage should not lose the comment either.  The
-    task-scoped HTML marker makes re-delivery idempotent.
+    tenant/PR HTML marker lets a retry update the same summary.
     """
 
     ATTEMPTS = 3
@@ -60,14 +62,22 @@ class ReviewCommentService:
             task_input = {}
         error = None
         for attempt in range(1, self.ATTEMPTS + 1):
+            if delivery_lost():
+                return False
             try:
                 client = self.github_client_for_installation(installation_id)
+                if delivery_lost():
+                    return False
                 client.upsert_comment(
                     issue_url,
                     to_markdown(value, self.settings.report_max_findings),
                     review_comment_marker(tenant_id, issue_url, task_id),
                 )
                 self.metrics.inc("comment_delivered_total")
+                if delivery_lost():
+                    return True
+                if task_input.get("pending_comment_round") is not None:
+                    self._remember_delivery(task_id, {"pending_comment_round": None})
                 self._deliver_inline(
                     client, task_id, tenant_id, repository, pull_request, value,
                     task_input, head_sha,
@@ -243,6 +253,27 @@ class ReviewCommentService:
         except Exception:
             logger.exception("failed to persist GitHub delivery state")
 
+    def prepare_pending(
+        self, task_id: str, task_input: dict, execution_token: str, pending: Optional[str],
+    ) -> None:
+        """Save intent before either engine commits SUCCESS. The first round is ''."""
+        if not task_input.get("github_issue_url"):
+            pending = None
+        if task_input.get("pending_comment_round") != pending:
+            updates = {"pending_comment_round": pending}
+            OwnedStore(self.store, task_id, execution_token).update_task_input(task_id, updates)
+            task_input.update(updates)
+
+    def recover_pending(self, task_id: str, tenant_id: str, resume_id: str) -> None:
+        # The snapshot before claim may predate the previous worker's commit.
+        task = self.store.get(task_id, tenant_id)
+        if not task or task["state"] != "SUCCESS" or not task.get("report"):
+            return
+        task_input = task.get("input") or {}
+        if (task_input.get("pending_comment_round") == resume_id
+                and task_input.get("github_issue_url") and not delivery_lost()):
+            self._deliver_stored(task_id, tenant_id, task)
+
     def redeliver(self, task_id: str, tenant_id: Optional[str] = None) -> dict:
         """Re-post a stored review comment after a transient GitHub outage."""
         task = self.store.get(task_id, tenant_id)
@@ -250,12 +281,14 @@ class ReviewCommentService:
             raise ValueError("task not found")
         if task.get("state") != "SUCCESS" or not task.get("report"):
             raise ValueError("only successful tasks with a report can be re-posted")
-        task_input = task.get("input") or {}
-        issue_url = task_input.get("github_issue_url", "")
-        if not issue_url:
+        if not (task.get("input") or {}).get("github_issue_url"):
             raise ValueError("task has no GitHub comment target")
+        return self._deliver_stored(task_id, tenant_id, task)
+
+    def _deliver_stored(self, task_id: str, tenant_id: Optional[str], task: dict) -> dict:
+        task_input = task["input"]
         delivered = self.deliver(
-            issue_url, task_input.get("installation_id"), task_id,
+            task_input["github_issue_url"], task_input.get("installation_id"), task_id,
             task.get("tenant_id") or tenant_id or "default", task["report"],
             task.get("repository", ""), task.get("pull_request"),
             task_input.get("head_sha", ""), task_input,

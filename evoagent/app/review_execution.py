@@ -1,57 +1,32 @@
 """Execute reviews, shadow candidates and queued deliveries."""
-import hashlib
 import json
 import logging
 import uuid
 from typing import Any, Callable, Dict, Optional
 
-from ..errors import PermanentTaskError
+from ..errors import ExecutionOwnershipLost, PermanentTaskError
 from ..domain.finding_identity import canonical_identity
-from ..domain.models import TaskState, TraceEvent
+from ..domain.models import TaskState
 from ..domain.modes import BATCHED_ENGINE
+from ..ports.execution import (
+    OUTCOME_DEFERRED, OUTCOME_TERMINAL_NOOP, STALE_ROUND,
+    TASK_NOT_FOUND, TERMINAL_DUPLICATE, current_delivery, delivery_lost,
+)
 from ..ports.stores import StoreProtocol
-from ..time_utils import utc_now
+from ..ports.stores.ownership import OwnedStore
 from .comments import ReviewCommentService
-from .diff_fetch import fetch_initial_diff
 from .policies import ReviewPolicy
+from .review_failures import mark_dead_letter
+from .review_ownership import claim_queued_execution, load_queued_diff, load_queued_task
 
 
 logger = logging.getLogger("evoagent")
 
 
-def mark_dead_letter(
-    store, metrics, payload: Dict[str, Any], error: str, notifier=None,
-) -> None:
-    """Mark a pending task failed and raise an alert for a dead-letter delivery."""
-    task_id = payload.get("task_id", "")
-    tenant_id = payload.get("tenant_id", "default")
-    task = store.get(task_id, tenant_id) if task_id else None
-    if task and (task.get("input") or {}).get("resume_id") != payload.get("resume_id"):
-        return
-    if task and task.get("state") not in {
-        TaskState.SUCCESS.value, TaskState.FAILED.value,
-        TaskState.CANCELLED.value, TaskState.PAUSED_BUDGET.value,
-    }:
-        step = max(
-            [int(item.get("step", 0)) for item in task.get("trace", [])] or [0]
-        ) + 1
-        store.fail(
-            task_id, error,
-            TraceEvent(
-                step, TaskState.FAILED,
-                "Task entered the dead-letter queue: %s" % error, utc_now(),
-            ),
-        )
-    created = store.create_alert(
-        tenant_id, "dlq:%s" % (task_id or "unknown"), "critical",
-        "Task %s entered the dead-letter queue: %s" % (task_id, error),
-    )
-    if created and notifier is not None:
-        notifier.notify(
-            tenant_id, "dlq:%s" % (task_id or "unknown"), "critical",
-            "Task %s entered the dead-letter queue: %s" % (task_id, error),
-        )
-    metrics.inc("dead_letters_total")
+def _set_delivery_outcome(outcome):
+    delivery = current_delivery()
+    if delivery is not None:
+        delivery["outcome"] = outcome
 
 
 class ReviewExecutionService:
@@ -149,15 +124,19 @@ class ReviewExecutionService:
 
     def run_review(
         self, task_id: str, repository: str, pull_request: Optional[int],
-        diff: str, tenant_id: str,
+        diff: str, tenant_id: str, execution_token: Optional[str] = None,
     ):
         task = self.store.get(task_id, tenant_id)
         if not task:
             raise ValueError("task not found")
         task_input = task.get("input") or {}
+        owned_store = (
+            OwnedStore(self.store, task_id, execution_token)
+            if execution_token is not None else self.store
+        )
         if "prompt_version" not in task_input:
             task_input.update(self._execution_assignment(tenant_id, task_id))
-            self.store.update_task_input(task_id, task_input)
+            owned_store.update_task_input(task_id, task_input)
         if (
             task_input.get("review_engine") == BATCHED_ENGINE
             and self.batch_runner is not None
@@ -167,11 +146,18 @@ class ReviewExecutionService:
             # PAUSED_BUDGET instead of failing, and returns None for a paused
             # or cancelled run.  Per-batch usage already reached the quota
             # recorder, so no final accounting is needed here.
+            if execution_token is not None:
+                return self.batch_runner(task, diff, execution_token=execution_token)
             return self.batch_runner(task, diff)
         reviewer = self.build_agentic_reviewer(
             tenant_id, task_input["prompt_version"],
         )
+        if execution_token is not None:
+            reviewer.store = owned_store
+            reviewer.runtime.store = owned_store
         harness = self.harness_factory(reviewer)
+        if execution_token is not None:
+            harness.store = owned_store
         report = harness.run(task_id, repository, pull_request, diff, tenant_id)
         if self.quota is not None:
             execution = report.execution or {}
@@ -192,52 +178,62 @@ class ReviewExecutionService:
 
     def process_queued(self, payload: Dict[str, Any]) -> None:
         task_id = payload["task_id"]
-        task = self.store.get(task_id)
-        if not task:
-            raise PermanentTaskError("task record no longer exists")
-        tenant_id = task.get("tenant_id") or "default"
-        if (
-            payload.get("tenant_id", tenant_id) != tenant_id
-            or payload["repository"] != task["repository"]
-        ):
-            raise PermanentTaskError(
-                "queue payload does not match the task's tenant and repository"
+        task, tenant_id = load_queued_task(self.store, payload)
+        # The epoch/generation orders attempts; the Store decides round/state.
+        resume_id = payload.get("resume_id") or ""
+        execution_token, claim = claim_queued_execution(
+            self.store, task_id, tenant_id, resume_id,
+        )
+        redis_delivery = (current_delivery() or {}).get("redis_queue")
+        if execution_token is None:
+            if claim.status == TASK_NOT_FOUND:
+                raise PermanentTaskError("task record no longer exists")
+            if (claim.status == TERMINAL_DUPLICATE and redis_delivery
+                    and self.settings.auto_post_review):
+                self.comments.recover_pending(task_id, tenant_id, resume_id)
+            _set_delivery_outcome(
+                OUTCOME_TERMINAL_NOOP
+                if claim.status in {TERMINAL_DUPLICATE, STALE_ROUND}
+                else OUTCOME_DEFERRED
             )
-        # A delayed retry from an earlier delivery must not run a newer resume.
-        if (task.get("input") or {}).get("resume_id") != payload.get("resume_id"):
             return
-        diff = self.store.get_task_payload(task_id)
-        if diff is None and (
-            payload.get("diff_url") or payload.get("pull_request") is not None
-        ):
-            client = self.github_client_for_installation(payload.get("installation_id"))
-            diff = fetch_initial_diff(client, payload)
-            self.policy.validate_review(payload["repository"], diff)
-            encoded = diff.encode("utf-8")
-            self.store.save_task_payload(task_id, diff)
-            self.store.update_task_input(task_id, {
-                "diff_pending": False, "diff_bytes": len(encoded),
-                "diff_sha256": hashlib.sha256(encoded).hexdigest(),
-            })
-        if diff is None:
-            raise PermanentTaskError("task payload no longer exists")
+        try:
+            diff = load_queued_diff(
+                self.store, payload, task_id, tenant_id, execution_token,
+                self.github_client_for_installation, self.policy.validate_review,
+            )
+        except ExecutionOwnershipLost:
+            _set_delivery_outcome(OUTCOME_DEFERRED)
+            return
         # A paused or cancelled task must not be re-run by a redelivered queue
         # message; only an explicit resume (with additional tokens for a
         # budget pause) puts it back into the queue.
         if task["state"] in {TaskState.PAUSED_BUDGET.value, TaskState.CANCELLED.value}:
+            _set_delivery_outcome(OUTCOME_TERMINAL_NOOP)
             return
-        engine = (task.get("input") or {}).get("review_engine")
+        task_input = task.get("input") or {}
+        engine = task_input.get("review_engine")
+        issue_url = task_input.get("github_issue_url", payload.get("github_issue_url"))
+        post_comment = self.settings.auto_post_review and bool(issue_url)
         try:
+            if redis_delivery:
+                self.comments.prepare_pending(
+                    task_id, task_input, execution_token, resume_id if post_comment else None,
+                )
             with self.observability.span(
                 "review.async", task_id, task_id=task_id, tenant_id=tenant_id,
             ), self.metrics.timer("review_duration"):
                 report = self.run_review(
                     task_id, payload["repository"], payload.get("pull_request"),
-                    diff, tenant_id,
+                    diff, tenant_id, execution_token=execution_token,
                 )
             if report is None:
                 # PAUSED_BUDGET or cancelled inside the batched engine; the
                 # task state records why and no completion side effects run.
+                _set_delivery_outcome(OUTCOME_TERMINAL_NOOP)
+                return
+            if delivery_lost() or not self.store.execution_owned(task_id, execution_token):
+                _set_delivery_outcome(OUTCOME_DEFERRED)
                 return
             if task["state"] != TaskState.SUCCESS.value:
                 self.metrics.inc("reviews_total")
@@ -247,7 +243,13 @@ class ReviewExecutionService:
                     self.releases.observe(tenant_id, "llm-review", False, lane)
                 except Exception:
                     logger.exception("failed to record successful review release result")
+        except ExecutionOwnershipLost:
+            _set_delivery_outcome(OUTCOME_DEFERRED)
+            return
         except Exception as exc:
+            if delivery_lost() or not self.store.execution_owned(task_id, execution_token):
+                _set_delivery_outcome(OUTCOME_DEFERRED)
+                return
             self.metrics.inc("reviews_failed_total")
             lane = (task.get("input") or {}).get("release_lane", "stable")
             if task["state"] != TaskState.SUCCESS.value:
@@ -262,12 +264,12 @@ class ReviewExecutionService:
             raise
         # Comment delivery is a separate side effect: a GitHub outage must not
         # fail (and re-run) an otherwise successful review.
-        if payload.get("github_issue_url") and self.settings.auto_post_review:
+        if not delivery_lost() and post_comment:
             self.comments.deliver(
-                payload["github_issue_url"], payload.get("installation_id"),
+                issue_url, task_input.get("installation_id", payload.get("installation_id")),
                 task_id, tenant_id, report,
-                payload.get("repository", ""), payload.get("pull_request"),
-                payload.get("head_sha", ""), task.get("input") or {},
+                task["repository"], task.get("pull_request"),
+                task_input.get("head_sha", payload.get("head_sha", "")), task_input,
             )
 
     def redeliver_comment(
@@ -276,6 +278,13 @@ class ReviewExecutionService:
         return self.comments.redeliver(task_id, tenant_id)
 
     def on_dead_letter(self, payload: Dict[str, Any], error: str) -> None:
+        delivery = current_delivery() or {}
+        if not delivery.get("claim_attempted"):
+            # Invalid messages belong in the DLQ, not in a task's history.
+            return
         mark_dead_letter(
             self.store, self.metrics, payload, error, self.alert_notifier,
+            execution_token=delivery.get("execution_token"),
+            # The delivery already has an epoch even if DB claim failed.
+            execution_epoch=delivery.get("epoch"),
         )

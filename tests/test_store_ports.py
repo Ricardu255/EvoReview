@@ -65,9 +65,12 @@ class StorePortCompositionTests(unittest.TestCase):
         # one-time legacy-tenant migration hook, one-time GitHub App setup
         # states (save/consume), alert resolution, tenant user management,
         # expired task-data retention, and tenant/platform administration,
-        # plus batched-engine startup recovery (interrupted_tasks).
+        # plus batched-engine startup recovery (interrupted_tasks), and
+        # task-level execution ownership claim/query (claim_execution,
+        # execution_owned), durable delivery epoch helpers and the atomic
+        # dead-letter resolution.
         names = {name for name in dir(StoreProtocol) if not name.startswith("_")}
-        self.assertEqual(87, len(names))
+        self.assertEqual(94, len(names))
 
 
 if __name__ == "__main__":
