@@ -62,43 +62,50 @@ class QuotaStoreMixin:
         cost_usd: float = 0.0, defaults: Optional[Dict[str, Any]] = None,
         enforce: bool = True,
     ) -> bool:
+        with self._transaction(write=True) as conn:
+            return self._consume_tenant_quota(
+                conn, tenant_id, day, reviews, tokens, cost_usd, defaults, enforce,
+            )
+
+    def _consume_tenant_quota(
+        self, conn, tenant_id, day, reviews=0, tokens=0, cost_usd=0.0, defaults=None, enforce=True,
+    ):
         reviews = max(0, int(reviews))
         tokens = max(0, int(tokens))
         cost_usd = max(0.0, float(cost_usd))
         defaults = defaults or {}
-        with self._write() as conn:
-            self._acquire_key_lock(conn, "quota:%s:%s" % (tenant_id, day))
-            limits = conn.execute(self._sql(
-                "SELECT daily_reviews,daily_tokens,daily_cost_usd "
-                "FROM tenant_quotas WHERE tenant_id=?"
-            ), (tenant_id,)).fetchone()
-            if limits:
-                review_limit = int(limits["daily_reviews"])
-                token_limit = int(limits["daily_tokens"])
-                cost_limit = float(limits["daily_cost_usd"])
-            else:
-                review_limit = int(defaults.get("daily_reviews", 0))
-                token_limit = int(defaults.get("daily_tokens", 0))
-                cost_limit = float(defaults.get("daily_cost_usd", 0.0))
-            usage = conn.execute(self._sql(
-                "SELECT reviews,tokens,cost_usd FROM tenant_usage "
-                "WHERE tenant_id=? AND day=?"
-            ), (tenant_id, day)).fetchone()
-            used_reviews = int(usage["reviews"]) if usage else 0
-            used_tokens = int(usage["tokens"]) if usage else 0
-            used_cost = float(usage["cost_usd"]) if usage else 0.0
-            if enforce:
-                if review_limit > 0 and used_reviews + reviews > review_limit:
-                    return False
-                if token_limit > 0 and used_tokens + tokens > token_limit:
-                    return False
-                if cost_limit > 0 and used_cost + cost_usd > cost_limit:
-                    return False
-            conn.execute(self._sql(
-                "INSERT INTO tenant_usage(tenant_id,day,reviews,tokens,cost_usd) "
-                "VALUES (?,?,?,?,?) ON CONFLICT(tenant_id,day) DO UPDATE SET "
-                "reviews=tenant_usage.reviews+excluded.reviews,"
-                "tokens=tenant_usage.tokens+excluded.tokens,"
-                "cost_usd=tenant_usage.cost_usd+excluded.cost_usd"
-            ), (tenant_id, day, reviews, tokens, cost_usd))
+        self._acquire_key_lock(conn, "quota:%s:%s" % (tenant_id, day))
+        limits = conn.execute(self._sql(
+            "SELECT daily_reviews,daily_tokens,daily_cost_usd "
+            "FROM tenant_quotas WHERE tenant_id=?"
+        ), (tenant_id,)).fetchone()
+        if limits:
+            review_limit = int(limits["daily_reviews"])
+            token_limit = int(limits["daily_tokens"])
+            cost_limit = float(limits["daily_cost_usd"])
+        else:
+            review_limit = int(defaults.get("daily_reviews", 0))
+            token_limit = int(defaults.get("daily_tokens", 0))
+            cost_limit = float(defaults.get("daily_cost_usd", 0.0))
+        usage = conn.execute(self._sql(
+            "SELECT reviews,tokens,cost_usd FROM tenant_usage "
+            "WHERE tenant_id=? AND day=?"
+        ), (tenant_id, day)).fetchone()
+        used_reviews = int(usage["reviews"]) if usage else 0
+        used_tokens = int(usage["tokens"]) if usage else 0
+        used_cost = float(usage["cost_usd"]) if usage else 0.0
+        if enforce:
+            if review_limit > 0 and used_reviews + reviews > review_limit:
+                return False
+            if token_limit > 0 and used_tokens + tokens > token_limit:
+                return False
+            if cost_limit > 0 and used_cost + cost_usd > cost_limit:
+                return False
+        conn.execute(self._sql(
+            "INSERT INTO tenant_usage(tenant_id,day,reviews,tokens,cost_usd) "
+            "VALUES (?,?,?,?,?) ON CONFLICT(tenant_id,day) DO UPDATE SET "
+            "reviews=tenant_usage.reviews+excluded.reviews,"
+            "tokens=tenant_usage.tokens+excluded.tokens,"
+            "cost_usd=tenant_usage.cost_usd+excluded.cost_usd"
+        ), (tenant_id, day, reviews, tokens, cost_usd))
         return True

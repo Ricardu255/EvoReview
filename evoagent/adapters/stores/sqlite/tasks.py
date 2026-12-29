@@ -8,20 +8,6 @@ from ..shared.tasks import TaskLifecycleMixin
 
 
 class SqliteTaskStoreMixin(TaskLifecycleMixin):
-    def create(
-        self, task_id: str, repository: str, pull_request: Optional[int],
-        payload: Dict[str, Any], tenant_id: str = "default",
-    ) -> None:
-        now = utc_now()
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                "INSERT INTO tasks(id,state,repository,pull_request,input_json,report_json,error,"
-                "created_at,updated_at,tenant_id,cancel_requested) "
-                "VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, 0)",
-                (task_id, TaskState.PENDING.value, repository, pull_request,
-                 json.dumps(payload), now, now, tenant_id),
-            )
-
     @staticmethod
     def _write_succeed(conn, task_id, report, event):
         conn.execute(

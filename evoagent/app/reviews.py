@@ -105,12 +105,12 @@ class ReviewsApplicationService:
         installation_id: Optional[int] = None,
         tenant_id: str = "default", mode: str = "",
         repository_root: str = "", enabled_agents: Optional[list] = None,
-        enabled_skills: Optional[list] = None,
+        enabled_skills: Optional[list] = None, *, request_key_hash: str = "",
     ) -> Dict[str, Any]:
         return self.lifecycle.enqueue_review(
             repository, diff, pull_request, source, github_issue_url,
             installation_id, tenant_id, mode, repository_root,
-            enabled_agents, enabled_skills,
+            enabled_agents, enabled_skills, request_key_hash=request_key_hash,
         )
 
     def process_queued(self, payload: Dict[str, Any]) -> None:

@@ -12,6 +12,7 @@ logger = logging.getLogger("evoagent")
 # ``default``.  When the deployment configures a different default tenant,
 # they belong to that tenant instead of becoming invisible.
 LEGACY_TENANT_TABLES = (
+    "review_requests",  # Move bindings before deciding which tasks can follow.
     "tasks",
     "installations",
     "skill_versions",
@@ -35,6 +36,7 @@ LEGACY_TENANT_TABLES = (
 TENANT_UNIQUE_KEYS: Dict[str, Tuple[str, ...]] = {
     "skill_versions": ("skill_name", "version"),
     "skill_artifact_versions": ("skill_name", "version"),
+    "review_requests": ("key_hash",),
     "evaluation_cases": ("name",),
     "repository_grants": ("repository",),
     "deployments": ("skill_name",),
@@ -108,6 +110,14 @@ class MigrationStoreMixin(SqlStoreMixin):
         return state if isinstance(state, dict) else {"target": value, "remaining": {}}
 
     def _adopt_tenant_rows(self, conn, table: str, target: str) -> int:
+        if table == "tasks":
+            # A conflicting key stays in the legacy tenant with its own task.
+            cursor = conn.execute(self._sql(
+                "UPDATE tasks SET tenant_id=? WHERE tenant_id='default' "
+                "AND NOT EXISTS (SELECT 1 FROM review_requests r "
+                "WHERE r.task_id=tasks.id AND r.tenant_id='default')"
+            ), (target,))
+            return max(0, cursor.rowcount or 0)
         unique = TENANT_UNIQUE_KEYS.get(table)
         if not unique:
             cursor = conn.execute(self._sql(

@@ -1,5 +1,6 @@
 """Create, enqueue, resume and cancel review tasks."""
 import hashlib
+import json
 import logging
 import uuid
 from typing import Any, Callable, Dict, Optional
@@ -57,20 +58,24 @@ class ReviewLifecycleService:
         if self.quota is not None:
             self.quota.reserve_review(tenant_id)
         task_id = str(uuid.uuid4())
-        encoded = diff.encode("utf-8")
-        assignment = self.execution._execution_assignment(tenant_id, task_id)
+        payload = self._review_input(
+            diff, source, mode, repository_root, enabled_agents, enabled_skills,
+        )
         self.store.create(task_id, repository, pull_request, {
-            "source": source, "diff_bytes": len(encoded),
-            "diff_sha256": hashlib.sha256(encoded).hexdigest(),
-            **assignment,
-            "mode": mode,
-            "repository_root": repository_root,
-            "enabled_agents": enabled_agents or [],
-            "enabled_skills": enabled_skills or [],
-            **self._engine_pin(),
+            **payload, **self.execution._execution_assignment(tenant_id, task_id), **self._engine_pin(),
         }, tenant_id)
         self.store.save_task_payload(task_id, diff)
         return task_id
+
+    @staticmethod
+    def _review_input(diff, source, mode, repository_root, enabled_agents, enabled_skills):
+        encoded = diff.encode("utf-8")
+        return {
+            "source": source, "diff_bytes": len(encoded),
+            "diff_sha256": hashlib.sha256(encoded).hexdigest(),
+            "mode": mode, "repository_root": repository_root,
+            "enabled_agents": enabled_agents or [], "enabled_skills": enabled_skills or [],
+        }
 
     def create_deferred_task(
         self, repository: str, pull_request: Optional[int], source: str,
@@ -98,15 +103,10 @@ class ReviewLifecycleService:
         repository_root: str = "", enabled_agents: Optional[list] = None,
         enabled_skills: Optional[list] = None,
     ) -> Dict[str, Any]:
-        self.policy.validate_review(repository, diff)
-        selected_mode = RunMode.parse(mode) if mode else RunMode.AGENTIC
-        self.policy.require_agentic_model(self.chat_client_provider())
-        repository_root = self.policy.resolve_repository_root(
-            repository, repository_root, tenant_id,
+        selected_mode, repository_root = self.policy.validate_submission(
+            repository, diff, tenant_id, mode, repository_root,
+            enabled_agents, enabled_skills, self.chat_client_provider,
         )
-        self.policy.validate_enabled_agents(enabled_agents)
-        self.policy.validate_enabled_skills(enabled_skills, tenant_id)
-        self.policy.authorize_repository(tenant_id, repository)
         task_id = self.create_task(
             repository, diff, pull_request, source, tenant_id,
             repository_root, enabled_agents, enabled_skills, selected_mode.value,
@@ -170,33 +170,40 @@ class ReviewLifecycleService:
         installation_id: Optional[int] = None,
         tenant_id: str = "default", mode: str = "",
         repository_root: str = "", enabled_agents: Optional[list] = None,
-        enabled_skills: Optional[list] = None,
+        enabled_skills: Optional[list] = None, *, request_key_hash: str = "",
     ) -> Dict[str, Any]:
-        self.policy.validate_review(repository, diff)
-        selected_mode = RunMode.parse(mode) if mode else RunMode.AGENTIC
-        self.policy.require_agentic_model(self.chat_client_provider())
-        repository_root = self.policy.resolve_repository_root(
-            repository, repository_root, tenant_id,
+        selected_mode, repository_root = self.policy.validate_submission(
+            repository, diff, tenant_id, mode, repository_root,
+            enabled_agents, enabled_skills, self.chat_client_provider,
         )
-        self.policy.validate_enabled_agents(enabled_agents)
-        self.policy.validate_enabled_skills(enabled_skills, tenant_id)
-        self.policy.authorize_repository(tenant_id, repository)
-        task_id = self.create_task(
-            repository, diff, pull_request, source, tenant_id,
-            repository_root, enabled_agents, enabled_skills, selected_mode.value,
-        )
-        # Persist delivery metadata so a resumed task can repost its GitHub
-        # comment with the same installation-scoped credentials.
-        self.store.update_task_input(task_id, {
-            "github_issue_url": github_issue_url,
-            "installation_id": installation_id,
-        })
+        target = {"github_issue_url": github_issue_url, "installation_id": installation_id}
+        if request_key_hash:
+            task_id = str(uuid.uuid4())
+            payload = self._review_input(
+                diff, source, selected_mode.value, repository_root, enabled_agents, enabled_skills,
+            )
+            payload.update(target)
+            # Deployment choices belong to the original task, not the client's request.
+            identity = json.dumps([repository, pull_request, payload], sort_keys=True)
+            existing = self.store.create_review_once(
+                task_id, repository, pull_request, {
+                    **payload, **self.execution._execution_assignment(tenant_id, task_id), **self._engine_pin(),
+                }, tenant_id, diff=diff, key_hash=request_key_hash,
+                request_hash=hashlib.sha256(identity.encode("utf-8")).hexdigest(),
+                quota_defaults=self.quota.defaults if self.quota is not None else {},
+            )
+            if existing is not None:
+                return {**existing, "replayed": True}
+        else:
+            task_id = self.create_task(
+                repository, diff, pull_request, source, tenant_id,
+                repository_root, enabled_agents, enabled_skills, selected_mode.value,
+            )
+            self.store.update_task_input(task_id, target)
         self._submit({
             "task_id": task_id, "repository": repository,
             "pull_request": pull_request,
-            "github_issue_url": github_issue_url,
-            "installation_id": installation_id,
-            "tenant_id": tenant_id,
+            **target, "tenant_id": tenant_id,
         })
         self.metrics.inc("reviews_enqueued_total")
         return {

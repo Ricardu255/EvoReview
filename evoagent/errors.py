@@ -17,6 +17,10 @@ class ModelNotConfigured(RuntimeError):
     """The requested review path needs a model, but none is configured."""
 
 
+class ReviewRequestConflict(RuntimeError):
+    """A client reused a review key for different input."""
+
+
 class QuotaExceeded(RuntimeError):
     """A tenant exhausted one of its configured daily limits."""
 

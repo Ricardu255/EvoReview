@@ -9,6 +9,10 @@ class PostgresSchemaMixin:
                 id TEXT PRIMARY KEY, state TEXT NOT NULL, repository TEXT NOT NULL,
                 pull_request INTEGER, input_json JSONB NOT NULL, report_json JSONB,
                 error TEXT, created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL)""",
+            """CREATE TABLE IF NOT EXISTS review_requests (
+                tenant_id TEXT NOT NULL, key_hash TEXT NOT NULL, request_hash TEXT NOT NULL,
+                task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,
+                PRIMARY KEY(tenant_id, key_hash))""",
             """CREATE TABLE IF NOT EXISTS trace_events (
                 id BIGSERIAL PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), step INTEGER NOT NULL,
                 state TEXT NOT NULL, message TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL)""",
