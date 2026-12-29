@@ -31,6 +31,12 @@ class SqliteSchemaMixin:
                     PRIMARY KEY(tenant_id, key_hash))"""
             )
             conn.execute(
+                """CREATE TABLE IF NOT EXISTS review_outbox (
+                    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                    message_id TEXT NOT NULL, due_at BIGINT NOT NULL)"""
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS review_outbox_due ON review_outbox(due_at,task_id)")
+            conn.execute(
                 """CREATE TABLE IF NOT EXISTS failure_cases (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     task_id TEXT NOT NULL,

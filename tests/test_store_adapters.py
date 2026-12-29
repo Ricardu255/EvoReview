@@ -75,7 +75,7 @@ class StoreAdapterStructureTests(unittest.TestCase):
     def test_shared_contains_dialect_neutral_helpers(self):
         expected = {
             "__init__.py", "auth.py", "failures.py", "installations.py",
-            "github_delivery.py", "memory.py", "migrations.py", "prompt.py",
+            "delivery.py", "github_delivery.py", "memory.py", "migrations.py", "prompt.py",
             "quotas.py", "retention.py", "rows.py", "setup_state.py",
             "skills.py", "sql.py", "tasks.py", "webhook.py",
         }

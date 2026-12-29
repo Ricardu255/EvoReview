@@ -9,6 +9,7 @@ from ..domain.modes import BATCHED_ENGINE, RunMode
 from ..domain.models import TaskState
 from ..ports.stores import StoreProtocol
 from .policies import ReviewPolicy
+from .review_delivery import review_message, submit_review
 from .review_execution import ReviewExecutionService
 
 
@@ -151,19 +152,6 @@ class ReviewLifecycleService:
                 logger.exception("failed to evaluate review failure alert")
             raise
 
-    def _submit(self, payload: Dict[str, Any]) -> None:
-        task_id, tenant_id = payload["task_id"], payload["tenant_id"]
-        resume_id = payload.get("resume_id", "")
-        try:
-            self.queue.submit(payload, message_id=resume_id or task_id)
-        except Exception as exc:
-            # The queue may have accepted the message before the response was lost.
-            try:
-                self.store.record_submission_failure(task_id, tenant_id, resume_id, str(exc))
-            except Exception:
-                logger.exception("failed to record queue submission error for %s", task_id)
-            raise
-
     def enqueue_review(
         self, repository: str, diff: str, pull_request: Optional[int] = None,
         source: str = "api", github_issue_url: str = "",
@@ -177,7 +165,8 @@ class ReviewLifecycleService:
             enabled_agents, enabled_skills, self.chat_client_provider,
         )
         target = {"github_issue_url": github_issue_url, "installation_id": installation_id}
-        if request_key_hash:
+        recover = self.queue.backend == "redis-streams"
+        if request_key_hash or recover:
             task_id = str(uuid.uuid4())
             payload = self._review_input(
                 diff, source, selected_mode.value, repository_root, enabled_agents, enabled_skills,
@@ -191,6 +180,7 @@ class ReviewLifecycleService:
                 }, tenant_id, diff=diff, key_hash=request_key_hash,
                 request_hash=hashlib.sha256(identity.encode("utf-8")).hexdigest(),
                 quota_defaults=self.quota.defaults if self.quota is not None else {},
+                recover_delivery=recover,
             )
             if existing is not None:
                 return {**existing, "replayed": True}
@@ -200,11 +190,9 @@ class ReviewLifecycleService:
                 repository_root, enabled_agents, enabled_skills, selected_mode.value,
             )
             self.store.update_task_input(task_id, target)
-        self._submit({
-            "task_id": task_id, "repository": repository,
-            "pull_request": pull_request,
-            **target, "tenant_id": tenant_id,
-        })
+        submit_review(self.store, self.queue, review_message(
+            task_id, tenant_id, repository, pull_request, target,
+        ))
         self.metrics.inc("reviews_enqueued_total")
         return {
             "task_id": task_id, "state": "PENDING",
@@ -237,27 +225,25 @@ class ReviewLifecycleService:
         diff = self.store.get_task_payload(task_id)
         if diff is None:
             raise ValueError("task payload is no longer available")
-        if self.quota is not None:
-            self.quota.reserve_review(task.get("tenant_id", "default"))
+        tenant = task.get("tenant_id", "default")
+        recover = self.queue.backend == "redis-streams"
+        if self.quota is not None and not recover:
+            self.quota.reserve_review(tenant)
         # Checkpoints belong to the task. Each explicit resume is a distinct
         # delivery, while automatic retries keep the same message ID.
         task_input = task.get("input") or {}
         resume_id = uuid.uuid4().hex
         if not self.store.prepare_resume(
-            task_id, task.get("tenant_id", "default"), expected_state=task["state"],
+            task_id, tenant, expected_state=task["state"],
             previous_id=task_input.get("resume_id", ""), resume_id=resume_id,
-            additional_tokens=additional,
+            additional_tokens=additional, recover_delivery=recover,
+            quota_defaults=self.quota.defaults if recover and self.quota is not None else None,
         ):
             raise ValueError("task state changed; resume was not applied")
-        self._submit({
-            "task_id": task_id, "repository": task["repository"], "resume_id": resume_id,
-            "pull_request": task.get("pull_request"),
-            "github_issue_url": task_input.get("github_issue_url", ""),
-            "head_sha": task_input.get("head_sha", ""),
-            "installation_id": task_input.get("installation_id"),
-            "diff_url": task_input.get("diff_url", ""),
-            "tenant_id": task.get("tenant_id", "default"),
-        })
+        submit_review(self.store, self.queue, review_message(
+            task_id, tenant, task["repository"], task.get("pull_request"),
+            {**task_input, "resume_id": resume_id},
+        ))
         return {"task_id": task_id, "state": "PENDING", "resumed": True}
 
     def cancel_task(self, task_id: str, tenant_id: Optional[str] = None) -> bool:
