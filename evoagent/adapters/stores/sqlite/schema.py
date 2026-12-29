@@ -228,6 +228,12 @@ class SqliteSchemaMixin:
                 )"""
             )
             conn.execute(
+                """CREATE TABLE IF NOT EXISTS github_creations (
+                    tenant_id TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL,
+                    token TEXT NOT NULL, remote_id BIGINT, updated_at TEXT NOT NULL,
+                    PRIMARY KEY(tenant_id,kind,target))"""
+            )
+            conn.execute(
                 """CREATE TABLE IF NOT EXISTS github_delivery_state (
                     tenant_id TEXT NOT NULL,
                     repository TEXT NOT NULL,

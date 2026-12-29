@@ -4,6 +4,7 @@ import logging
 import time
 from typing import Any, Callable, Dict, Optional
 
+from .github_publication import publish_summary
 from ..domain.report import to_inline_markdown, to_markdown
 from ..ports.execution import delivery_lost
 from ..ports.stores.ownership import OwnedStore
@@ -68,8 +69,8 @@ class ReviewCommentService:
                 client = self.github_client_for_installation(installation_id)
                 if delivery_lost():
                     return False
-                client.upsert_comment(
-                    issue_url,
+                publish_summary(
+                    self.store, client, tenant_id, issue_url,
                     to_markdown(value, self.settings.report_max_findings),
                     review_comment_marker(tenant_id, issue_url, task_id),
                 )

@@ -1,6 +1,10 @@
 """Domain-neutral routing errors shared by application and queue adapters."""
 
 
+class GitHubCreateRejected(RuntimeError):
+    """A create was rejected before GitHub could commit the resource."""
+
+
 class PermanentTaskError(RuntimeError):
     """An error that must not be retried."""
 

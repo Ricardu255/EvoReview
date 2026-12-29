@@ -248,6 +248,10 @@ Then open a new PR, reopen a PR, or push a commit to a PR. In GitHub **Settings 
 
 Results are stored only in the console by default. PR comments are written back only when `EVOAGENT_AUTO_POST_REVIEW=true`.
 
+With the built-in GitHub client, services sharing one database reserve a summary creation per tenant and PR issue URL in the additive github_creations table. Existing marked comments remain updatable. New comments carry a second HTML marker for the specific attempt. Keep these markers intact. Upgrade all senders together. A rollback ignores these reservations and can create duplicates.
+
+After a timeout, disconnect or ambiguous server error, retries look for the original marker before updating the comment. They do not issue a second create merely because a listing is empty. A definite rejection can release its own reservation. If the original write never happened (including a crash before POST), later deliveries can remain unconfirmed. Inspect the delivery audit and the corresponding row with a null remote_id. Check the PR and retry delivery after visibility catches up. Before any manual release, stop senders and independently establish that no write is in flight or committed. Never delete reservations based only on age. Existing duplicates are not removed. Custom clients implementing only upsert_comment retain their own delivery semantics.
+
 Set `EVOAGENT_INLINE_REVIEW_COMMENTS=true` to additionally post each accepted finding as a GitHub inline review comment on its changed line. This requires `Pull requests: Read and write`; inline delivery is best-effort and a failure does not affect the summary comment or the review result.
 
 Set `EVOAGENT_AUTO_POST_CHECKS=true` to publish a completed `EvoReview` Check Run for the reviewed commit. High-risk findings produce `failure`, other findings `neutral`, and a clean review `success`. Check Runs require a GitHub App with `Checks: write`; a PAT generally cannot create them. Check delivery is also best-effort.
