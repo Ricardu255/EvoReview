@@ -25,6 +25,12 @@ class SqliteSchemaMixin:
                 )"""
             )
             conn.execute(
+                """CREATE TABLE IF NOT EXISTS review_requests (
+                    tenant_id TEXT NOT NULL, key_hash TEXT NOT NULL, request_hash TEXT NOT NULL,
+                    task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,
+                    PRIMARY KEY(tenant_id, key_hash))"""
+            )
+            conn.execute(
                 """CREATE TABLE IF NOT EXISTS failure_cases (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     task_id TEXT NOT NULL,

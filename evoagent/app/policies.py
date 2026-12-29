@@ -1,8 +1,9 @@
 """Review-facing policy checks shared by the application services."""
 import os
-from typing import Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 
 from ..config import Settings
+from ..domain.modes import RunMode
 from ..errors import ModelNotConfigured
 from ..ports.stores import StoreProtocol
 
@@ -19,6 +20,23 @@ class ReviewPolicy:
         self.store = store
         self.repository_roots = repository_roots
         self.active_skills = active_skills
+
+    def validate_submission(
+        self, repository: str, diff: str, tenant_id: str, mode: str, repository_root: str,
+        enabled_agents: Optional[list], enabled_skills: Optional[list],
+        chat_client_provider: Callable[[], Any],
+    ) -> Tuple[RunMode, str]:
+        """Apply the same checks before synchronous, asynchronous and repeated requests."""
+        self.validate_review(repository, diff)
+        selected_mode = RunMode.parse(mode) if mode else RunMode.AGENTIC
+        self.require_agentic_model(chat_client_provider())
+        repository_root = self.resolve_repository_root(
+            repository, repository_root, tenant_id,
+        )
+        self.validate_enabled_agents(enabled_agents)
+        self.validate_enabled_skills(enabled_skills, tenant_id)
+        self.authorize_repository(tenant_id, repository)
+        return selected_mode, repository_root
 
     def validate_review(self, repository: str, diff: str) -> None:
         if not repository or len(repository) > 250:

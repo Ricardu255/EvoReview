@@ -148,6 +148,7 @@ def _schemas() -> Dict[str, Any]:
                 "task_id": {"type": "string", "format": "uuid"},
                 "state": {"type": "string"},
                 "queue": {"type": "string"},
+                "replayed": {"type": "boolean"},
                 "report": _ref("ReviewReport"),
             },
         },
@@ -473,17 +474,27 @@ def _paths() -> Dict[str, Any]:
             "post": _operation(
                 "createReview", "Create a synchronous or asynchronous review task", ["reviews"],
                 {
+                    "200": _json(_ref("TaskCreateResponse")),
                     "201": _json(_ref("TaskCreateResponse")),
                     "202": _json(_ref("TaskCreateResponse")),
                     "400": _error("Invalid review request"),
                     "401": _error("Authentication required"),
                     "403": _error("Permission denied"),
+                    "409": _error("Idempotency-Key used for a different review"),
+                    "429": _error("Quota exceeded"),
                     "503": _error("Model not configured"),
                 },
                 request=_ref("ReviewRequest"),
                 parameters=[{
                     "name": "async", "in": "query", "required": False,
                     "schema": {"type": "boolean", "default": False},
+                }, {
+                    "name": "Idempotency-Key", "in": "header", "required": False,
+                    "description": (
+                        "Async only. Scoped to the tenant and authenticated user for the task lifetime. "
+                        "Retries return 200 with the original task ID and current state without resubmitting."
+                    ),
+                    "schema": {"type": "string", "pattern": "^[A-Za-z0-9._:-]{1,128}$"},
                 }],
             )
         },

@@ -308,6 +308,17 @@ Auto-fix only covers rules that are deterministically safe, such as debug output
 
 The `diff` in `POST /v1/reviews` defaults to a 1 MiB maximum; a single task defaults to at most 8 steps and 120 seconds. These can be tuned via environment variables; see `.env.example`. Markdown reports render at most `EVOAGENT_REPORT_MAX_FINDINGS` (50) findings and note how many were omitted; the JSON report keeps every finding.
 
+### Retrying an asynchronous review
+
+For `POST /v1/reviews?async=true`, send one `Idempotency-Key` header per logical request. Generate a fresh random value for each intentional review and reuse it after a lost response. Keys are case-sensitive and accept 1-128 ASCII letters, digits, dots, underscores, colons or hyphens. The scope is one tenant and authenticated user. With authentication disabled, all local clients share one identity.
+
+- A new request returns `202` after queue submission. The task, input, key binding and daily review reservation commit together before the queue call.
+- A matching retry returns `200` with `task_id`, current `state` and `replayed: true`. It consumes no additional review quota and does not submit a message. A `PENDING` response does not prove Redis received the original message. Inspect `/v1/tasks/{task_id}` before deciding how to proceed.
+- Reusing a key with different review inputs returns `409`. Malformed or repeated keys return `400`. Request validation and access checks still apply.
+- The binding lasts as long as the task, including after payload retention. The store keeps hashes of the scoped key and normalized request. Requests without a key, synchronous reviews and explicit resumes retain their existing behavior.
+
+Upgrade all API instances before relying on this header. The SQLite and PostgreSQL stores create `review_requests` at startup. Existing tasks receive no key. During legacy tenant adoption, a conflicting key and its original task stay together in the old tenant. Rolling back to an earlier API leaves the table in place but stops honoring keys.
+
 ## Isolation and Task Recovery
 
 Prompt versions, evaluation samples, evolution runs, and dead-letter operations are scoped to the authenticated tenant. Rows written before tenancy existed are adopted by `EVOAGENT_DEFAULT_TENANT_ID` on the first startup with a non-`default` value, and the `schema_meta` marker records what was moved. If the target tenant already owns the same unique key (for example the same repository grant), that legacy row is left in `default`, a warning lists it, and the next startup retries it after the collision is resolved.

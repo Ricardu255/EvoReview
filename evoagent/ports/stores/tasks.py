@@ -16,6 +16,14 @@ class TaskStorePort(ReviewStore, Protocol):
     ) -> None:
         ...
 
+    def create_review_once(
+        self, task_id: str, repository: str, pull_request: Optional[int],
+        payload: Dict[str, Any], tenant_id: str, *, diff: str,
+        key_hash: str, request_hash: str, quota_defaults: Dict[str, Any],
+    ) -> Optional[Dict[str, str]]:
+        """Reserve once and create atomically. Return an existing task on replay."""
+        ...
+
     def transition(
         self, task_id: str, event: TraceEvent,
         execution_token: Optional[str] = None,

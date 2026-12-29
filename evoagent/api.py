@@ -24,7 +24,7 @@ from .adapters.metrics import metrics
 from .domain.modes import public_taxonomy, resolve_mode
 from .domain.report import to_markdown
 from .domain.sarif import to_sarif
-from .errors import AuthenticationRequired, ModelNotConfigured, QuotaExceeded
+from .errors import AuthenticationRequired, ModelNotConfigured, QuotaExceeded, ReviewRequestConflict
 from .openapi import build_openapi
 from .service import ReviewService
 
@@ -75,6 +75,16 @@ def text_field(payload: Dict[str, Any], name: str) -> str:
     """Read an optional string field, treating JSON null as absent."""
     value = payload.get(name)
     return "" if value is None else str(value)
+
+
+def review_key_hash(headers, user_id: str) -> str:
+    """Keep raw client keys out of queue messages, logs and task metadata."""
+    keys = [v for name, v in headers.items() if name.lower() == "idempotency-key"]
+    if not keys:
+        return ""
+    if len(keys) != 1 or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", keys[0]):
+        raise ValueError("expected one Idempotency-Key of 1-128 letters, digits or . _ : -")
+    return hashlib.sha256(json.dumps([user_id, keys[0]]).encode("utf-8")).hexdigest()
 
 
 class ApiHandler(BaseHTTPRequestHandler):
@@ -711,13 +721,17 @@ class ApiHandler(BaseHTTPRequestHandler):
                     "enabled_skills": enabled_skills,
                 }
                 if query.get("async", ["false"])[0].lower() == "true":
+                    key_hash = review_key_hash(self.headers, principal.user_id)
+                    if key_hash:
+                        options["request_key_hash"] = key_hash
                     result = self.service.enqueue_review(*args, **options)
-                    status = 202
+                    status = 200 if result.get("replayed") else 202
                 else:
                     result = self.service.create_review(*args, **options)
                     status = 201
                 self.service.store.audit(
-                    principal.tenant_id, principal.username, "review.create",
+                    principal.tenant_id, principal.username,
+                    "review.replay" if status == 200 else "review.create",
                     text_field(payload, "repository"), {
                         "async": query.get("async", ["false"])[0],
                         "mode": text_field(payload, "mode"),
@@ -1145,6 +1159,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._send_json(403, {"error": str(exc)})
         except ModelNotConfigured as exc:
             self._send_json(503, {"error": str(exc)})
+        except ReviewRequestConflict as exc:
+            self._send_json(409, {"error": str(exc)})
         except QuotaExceeded as exc:
             self._send_json(429, {"error": str(exc)})
         except Exception:

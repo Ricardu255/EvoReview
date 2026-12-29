@@ -1,9 +1,9 @@
 """Task transitions shared by the SQLite and PostgreSQL stores."""
 import json
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from ....domain.models import TaskState, TraceEvent
-from ....errors import ExecutionOwnershipLost
+from ....errors import ExecutionOwnershipLost, QuotaExceeded, ReviewRequestConflict
 from ....ports.execution import (
     CLAIMED, DeadLetterResult, DEAD_LETTER_ALREADY_FAILED,
     DEAD_LETTER_APPLIED, DEAD_LETTER_NOT_FOUND, DEAD_LETTER_OWNED_CONFLICT,
@@ -32,6 +32,53 @@ TERMINAL_STATES = {
 
 
 class TaskLifecycleMixin(SqlStoreMixin):
+    def create(
+        self, task_id: str, repository: str, pull_request: Optional[int],
+        payload: Dict[str, Any], tenant_id: str = "default",
+    ) -> None:
+        with self._write() as conn:
+            self._insert_task(conn, task_id, repository, pull_request, payload, tenant_id, utc_now())
+
+    def _insert_task(self, conn, task_id, repository, pull_request, payload, tenant_id, now):
+        conn.execute(self._sql(
+            "INSERT INTO tasks(id,state,repository,pull_request,input_json,report_json,error,"
+            "created_at,updated_at,tenant_id,cancel_requested) "
+            "VALUES (?,?,?,?,?::jsonb,NULL,NULL,?,?,?,?)"
+        ), (
+            task_id, TaskState.PENDING.value, repository, pull_request,
+            json.dumps(payload, ensure_ascii=False), now, now, tenant_id, False,
+        ))
+
+    def create_review_once(
+        self, task_id: str, repository: str, pull_request: Optional[int],
+        payload: Dict[str, Any], tenant_id: str, *, diff: str,
+        key_hash: str, request_hash: str, quota_defaults: Dict[str, Any],
+    ) -> Optional[Dict[str, str]]:
+        # Lock even the first use of the key. A replay must bypass quota
+        # admission, including when the original request used the last slot.
+        with self._transaction(write=True, key="review:%s:%s" % (tenant_id, key_hash)) as conn:
+            row = conn.execute(self._sql(
+                "SELECT r.task_id, r.request_hash, t.state FROM review_requests r "
+                "JOIN tasks t ON t.id=r.task_id AND t.tenant_id=r.tenant_id "
+                "WHERE r.tenant_id=? AND r.key_hash=?"
+            ), (tenant_id, key_hash)).fetchone()
+            if row:
+                if row["request_hash"] != request_hash:
+                    raise ReviewRequestConflict("Idempotency-Key already used for a different review")
+                return {"task_id": row["task_id"], "state": row["state"]}
+
+            now = utc_now()
+            if not self._consume_tenant_quota(
+                conn, tenant_id, now[:10], reviews=1, defaults=quota_defaults,
+            ):
+                raise QuotaExceeded("tenant daily review, token or cost quota is exhausted")
+            self._insert_task(conn, task_id, repository, pull_request, payload, tenant_id, now)
+            self._write_task_payload(conn, task_id, diff)
+            conn.execute(self._sql(
+                "INSERT INTO review_requests(tenant_id,key_hash,request_hash,task_id) VALUES (?,?,?,?)"
+            ), (tenant_id, key_hash, request_hash, task_id))
+            return None
+
     def _locked_task(self, conn, task_id, tenant_id=None):
         # SQLite's write transaction already holds the writer lock.
         query = "SELECT state,cancel_requested,input_json FROM tasks WHERE id=?"

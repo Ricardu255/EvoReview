@@ -9,12 +9,15 @@ persistent PostgreSQL database.
 import os
 import sqlite3
 import tempfile
+import threading
 import time
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
 
 from evoagent.domain.models import ReviewReport, TaskState, TraceEvent
-from evoagent.errors import ExecutionOwnershipLost
+from evoagent.errors import ExecutionOwnershipLost, QuotaExceeded, ReviewRequestConflict
 from evoagent.adapters.stores.sqlite.store import TaskStore
 from evoagent.time_utils import utc_now
 from evoagent.ports.stores import StoreProtocol
@@ -287,6 +290,78 @@ class StoreContract:
         self.assertFalse(self.store.prepare_resume(task, "a"))
         self.assertFalse(self.store.is_cancelled(task))
         self.assertEqual("PENDING", self.store.get(task, "a")["state"])
+
+    def _submit_keyed(self, tid, key="key", fingerprint="same"):
+        return self.store.create_review_once(
+            tid, "org/a", 1, {"source": "api"}, "a", diff="diff",
+            key_hash=key, request_hash=fingerprint, quota_defaults={"daily_reviews": 1},
+        )
+
+    def test_concurrent_keyed_creation_returns_one_task_at_quota_limit(self):
+        barrier = threading.Barrier(2, timeout=10)
+
+        def submit(tid):
+            barrier.wait()
+            return self._submit_keyed(tid)
+
+        ids = [_uid(), _uid()]
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(submit, ids))
+        self.assertEqual(1, results.count(None))
+        winner = ids[results.index(None)]
+        self.assertIn({"task_id": winner, "state": "PENDING"}, results)
+        self.assertEqual([winner], [t["id"] for t in self.store.list_tasks(tenant_id="a")])
+        self.assertEqual("diff", self.store.get_task_payload(winner))
+        with self.assertRaises(ReviewRequestConflict):
+            self._submit_keyed(_uid(), fingerprint="different")
+        with self.assertRaises(QuotaExceeded):
+            self._submit_keyed(_uid(), key="another")
+        self.store.set_tenant_quota("a", 2, 0, 0.0)
+        self.assertIsNone(self._submit_keyed(_uid(), key="another"))
+
+    def test_key_survives_payload_retention_and_preserves_result(self):
+        tid = _uid()
+        self.assertIsNone(self._submit_keyed(tid))
+        self.store.succeed(tid, _report(), _trace(1, TaskState.SUCCESS))
+        self.store.purge_expired_task_data("2999-01-01T00:00:00+00:00")
+        self.assertIsNone(self.store.get_task_payload(tid))
+        self.assertEqual({"task_id": tid, "state": "SUCCESS"}, self._submit_keyed(_uid()))
+        self.assertIsNone(self.store.get_task_payload(tid))
+        self.assertEqual(1, len(self.store.get(tid, "a")["trace"]))
+
+    def test_legacy_adoption_keeps_tasks_and_their_request_keys_together(self):
+        def submit(tenant, key):
+            return self.store.create_review_once(
+                _uid(), "org/a", 1, {}, tenant, diff="diff",
+                key_hash=key, request_hash="same", quota_defaults={},
+            )
+
+        for tenant, key in (("default", "move"), ("default", "shared"), ("other", "shared")):
+            self.assertIsNone(submit(tenant, key))
+        moved = submit("default", "move")
+        original = submit("default", "shared")
+        existing = submit("other", "shared")
+        self.assertNotEqual(original, existing)
+        self.assertTrue(self.store.migrate_legacy_tenant("other"))
+        self.assertEqual(moved, submit("other", "move"))
+        self.assertEqual(existing, submit("other", "shared"))
+        self.assertEqual(original, submit("default", "shared"))
+        self.assertIsNone(self.store.get(original["task_id"], "other"))
+
+    def test_keyed_creation_rolls_back_after_payload_write(self):
+        tid = _uid()
+        write = self.store._write_task_payload
+
+        def abort(*args):
+            write(*args)
+            raise RuntimeError("interrupted")
+
+        with patch.object(self.store, "_write_task_payload", side_effect=abort):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self._submit_keyed(tid)
+        self.assertIsNone(self.store.get(tid, "a"))
+        self.assertIsNone(self.store.get_task_payload(tid))
+        self.assertIsNone(self._submit_keyed(_uid()))
 
     def test_submission_failure_checks_tenant_round_and_owner(self):
         task = "submit-" + _uid()
