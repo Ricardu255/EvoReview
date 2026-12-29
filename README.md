@@ -361,6 +361,8 @@ Tasks pin their actual prompt version at creation. Canary tasks execute the cand
 
 Redis delivery renews ownership, backs off before requeueing a failed task, and deduplicates successful logical deliveries for 24 hours. The stream and dead-letter stream are trimmed to `EVOAGENT_QUEUE_STREAM_MAXLEN` and `EVOAGENT_QUEUE_DLQ_MAXLEN`. Delivery remains at least once after outages or expiration of that window; external side effects should retain their own idempotency keys. Cancelling a task ends its delivery without retries, dead letters, or alerts.
 
+If enqueue or resume times out, the queue may already have received the message. Check the task before submitting again. A producer can mark only its own pending, unclaimed round as failed. If cancellation was already requested, that round ends as cancelled instead. A later successful delivery clears the current error and preserves earlier events. Submitting a new review creates a separate task. A process exit before the first Redis write can still leave a pending task without a message.
+
 ### Redis delivery recovery
 
 Messages rejected before a database claim, including repository mismatches, can enter the dead-letter stream without failing the referenced task. A valid delivery that exhausts its claim attempts can still fail an unowned task in the same round and epoch.

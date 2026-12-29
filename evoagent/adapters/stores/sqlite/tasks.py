@@ -25,7 +25,7 @@ class SqliteTaskStoreMixin(TaskLifecycleMixin):
     @staticmethod
     def _write_succeed(conn, task_id, report, event):
         conn.execute(
-            "UPDATE tasks SET state = ?, report_json = ?, updated_at = ? WHERE id = ?",
+            "UPDATE tasks SET state = ?, error = NULL, report_json = ?, updated_at = ? WHERE id = ?",
             (TaskState.SUCCESS.value, json.dumps(report.to_dict(), ensure_ascii=False), event.created_at, task_id),
         )
         conn.execute(

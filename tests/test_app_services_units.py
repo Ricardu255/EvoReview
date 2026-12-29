@@ -308,11 +308,13 @@ class _LifecycleStore:
     def get(self, task_id, tenant_id=None):
         return self.tasks.get(task_id)
 
-    def fail(self, task_id, error, event):
+    def record_submission_failure(self, task_id, tenant_id, expected_resume_id, error):
         task = self.tasks[task_id]
+        if tenant_id != task["tenant_id"] or expected_resume_id:
+            return False
         task["state"] = "FAILED"
         task["error"] = error
-        task["trace"].append(event)
+        return True
 
 
 class _LifecycleExecution:
