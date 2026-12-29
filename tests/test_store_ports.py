@@ -45,7 +45,9 @@ class StorePortCompositionTests(unittest.TestCase):
 
     def test_ports_keep_the_expected_methods(self):
         expected = {
-            TaskStorePort: {"create", "transition", "get", "save_checkpoint"},
+            TaskStorePort: {
+                "create", "transition", "get", "save_checkpoint", "record_submission_failure",
+            },
             MemoryStorePort: {"save_agent_memory", "list_agent_memories"},
             FailureStorePort: {"record_failure_case", "save_evaluation_case"},
             EvolutionStorePort: {"save_evolution_run", "update_evolution_run"},
@@ -67,10 +69,10 @@ class StorePortCompositionTests(unittest.TestCase):
         # expired task-data retention, and tenant/platform administration,
         # plus batched-engine startup recovery (interrupted_tasks), and
         # task-level execution ownership claim/query (claim_execution,
-        # execution_owned), durable delivery epoch helpers and the atomic
-        # dead-letter resolution.
+        # execution_owned), durable delivery epoch helpers, atomic dead-letter
+        # resolution, and guarded submission failure recording.
         names = {name for name in dir(StoreProtocol) if not name.startswith("_")}
-        self.assertEqual(94, len(names))
+        self.assertEqual(95, len(names))
 
 
 if __name__ == "__main__":

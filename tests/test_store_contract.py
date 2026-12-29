@@ -288,6 +288,54 @@ class StoreContract:
         self.assertFalse(self.store.is_cancelled(task))
         self.assertEqual("PENDING", self.store.get(task, "a")["state"])
 
+    def test_submission_failure_checks_tenant_round_and_owner(self):
+        task = "submit-" + _uid()
+        self.store.create(task, "org/a", 1, {}, "a")
+        record = self.store.record_submission_failure
+        self.assertFalse(record(task, "b", "", "wrong tenant"))
+        self.assertFalse(record(task, None, "", "missing tenant"))
+        self.assertTrue(record(task, "a", "", "offline"))
+        self.assertFalse(record(task, "a", "", "duplicate"))
+        self.assertTrue(self.store.prepare_resume(
+            task, "a", expected_state="FAILED", resume_id="first",
+        ))
+        self.assertFalse(record(task, "a", "", "late"))
+        self.assertTrue(record(task, "a", "first", "retry failed"))
+        self.assertTrue(self.store.prepare_resume(
+            task, "a", expected_state="FAILED", previous_id="first", resume_id="second",
+        ))
+        self.assertFalse(record(task, "a", "first", "late retry"))
+        self.assertEqual(CLAIMED, self.store.claim_execution(
+            task, "a", "worker", expected_resume_id="second", generation=1,
+        ).status)
+        self.assertFalse(record(task, "a", "second", "already taken"))
+        current = self.store.get(task, "a")
+        self.assertEqual("PENDING", current["state"])
+        self.assertIsNone(current["error"])
+        self.assertEqual([1, 2], [e["step"] for e in current["trace"]])
+        self.assertTrue(self.store.execution_owned(task, "worker"))
+
+    def test_submission_error_finishes_unclaimed_cancellation(self):
+        task = "cancel-" + _uid()
+        self.store.create(task, "org/a", 1, {}, "a")
+        self.assertTrue(self.store.request_cancel(task, "a"))
+        self.assertTrue(self.store.record_submission_failure(task, "a", "", "offline"))
+        self.assertFalse(self.store.record_submission_failure(task, "a", "", "duplicate"))
+        current = self.store.get(task, "a")
+        self.assertEqual("CANCELLED", current["state"])
+        self.assertTrue(current["cancel_requested"])
+        self.assertIsNone(current["error"])
+        self.assertEqual(["CANCELLED"], [e["state"] for e in current["trace"]])
+
+    def test_success_clears_error_without_erasing_prior_events(self):
+        task = "retry-" + _uid()
+        self.store.create(task, "org/a", 1, {}, "a")
+        self.store.fail(task, "offline", _trace(1, TaskState.FAILED))
+        self.store.succeed(task, _report(), _trace(2, TaskState.SUCCESS))
+        current = self.store.get(task, "a")
+        self.assertIsNone(current["error"])
+        self.assertEqual(["FAILED", "SUCCESS"], [e["state"] for e in current["trace"]])
+
     def test_cancelling_paused_task_is_immediate_and_tenant_scoped(self):
         task = "paused-" + _uid()
         self.store.create(task, "org/a", 1, {}, "a")

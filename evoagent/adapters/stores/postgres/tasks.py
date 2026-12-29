@@ -25,7 +25,7 @@ class PostgresTaskStoreMixin(TaskLifecycleMixin):
     @staticmethod
     def _write_succeed(conn, task_id, report, event):
         conn.execute(
-            "UPDATE tasks SET state=%s,report_json=%s::jsonb,updated_at=%s WHERE id=%s",
+            "UPDATE tasks SET state=%s,error=NULL,report_json=%s::jsonb,updated_at=%s WHERE id=%s",
             (TaskState.SUCCESS.value, json.dumps(report.to_dict(), ensure_ascii=False), event.created_at, task_id),
         )
         conn.execute(

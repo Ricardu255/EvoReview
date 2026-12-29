@@ -5,9 +5,8 @@ import uuid
 from typing import Any, Callable, Dict, Optional
 
 from ..domain.modes import BATCHED_ENGINE, RunMode
-from ..domain.models import TaskState, TraceEvent
+from ..domain.models import TaskState
 from ..ports.stores import StoreProtocol
-from ..time_utils import utc_now
 from .policies import ReviewPolicy
 from .review_execution import ReviewExecutionService
 
@@ -152,6 +151,19 @@ class ReviewLifecycleService:
                 logger.exception("failed to evaluate review failure alert")
             raise
 
+    def _submit(self, payload: Dict[str, Any]) -> None:
+        task_id, tenant_id = payload["task_id"], payload["tenant_id"]
+        resume_id = payload.get("resume_id", "")
+        try:
+            self.queue.submit(payload, message_id=resume_id or task_id)
+        except Exception as exc:
+            # The queue may have accepted the message before the response was lost.
+            try:
+                self.store.record_submission_failure(task_id, tenant_id, resume_id, str(exc))
+            except Exception:
+                logger.exception("failed to record queue submission error for %s", task_id)
+            raise
+
     def enqueue_review(
         self, repository: str, diff: str, pull_request: Optional[int] = None,
         source: str = "api", github_issue_url: str = "",
@@ -179,21 +191,13 @@ class ReviewLifecycleService:
             "github_issue_url": github_issue_url,
             "installation_id": installation_id,
         })
-        try:
-            self.queue.submit({
-                "task_id": task_id, "repository": repository,
-                "pull_request": pull_request,
-                "github_issue_url": github_issue_url,
-                "installation_id": installation_id,
-                "tenant_id": tenant_id,
-            }, message_id=task_id)
-        except Exception as exc:
-            trace = (self.store.get(task_id, tenant_id) or {}).get("trace", [])
-            step = max([int(item["step"]) for item in trace] or [0]) + 1
-            self.store.fail(task_id, str(exc), TraceEvent(
-                step, TaskState.FAILED, "Queue delivery failed: %s" % exc, utc_now(),
-            ))
-            raise
+        self._submit({
+            "task_id": task_id, "repository": repository,
+            "pull_request": pull_request,
+            "github_issue_url": github_issue_url,
+            "installation_id": installation_id,
+            "tenant_id": tenant_id,
+        })
         self.metrics.inc("reviews_enqueued_total")
         return {
             "task_id": task_id, "state": "PENDING",
@@ -238,22 +242,15 @@ class ReviewLifecycleService:
             additional_tokens=additional,
         ):
             raise ValueError("task state changed; resume was not applied")
-        try:
-            self.queue.submit({
-                "task_id": task_id, "repository": task["repository"], "resume_id": resume_id,
-                "pull_request": task.get("pull_request"),
-                "github_issue_url": task_input.get("github_issue_url", ""),
-                "head_sha": task_input.get("head_sha", ""),
-                "installation_id": task_input.get("installation_id"),
-                "diff_url": task_input.get("diff_url", ""),
-                "tenant_id": task.get("tenant_id", "default"),
-            }, message_id=resume_id)
-        except Exception as exc:
-            step = max([int(item["step"]) for item in task.get("trace", [])] or [0]) + 1
-            self.store.fail(task_id, str(exc), TraceEvent(
-                step, TaskState.FAILED, "Resume delivery failed: %s" % exc, utc_now(),
-            ))
-            raise
+        self._submit({
+            "task_id": task_id, "repository": task["repository"], "resume_id": resume_id,
+            "pull_request": task.get("pull_request"),
+            "github_issue_url": task_input.get("github_issue_url", ""),
+            "head_sha": task_input.get("head_sha", ""),
+            "installation_id": task_input.get("installation_id"),
+            "diff_url": task_input.get("diff_url", ""),
+            "tenant_id": task.get("tenant_id", "default"),
+        })
         return {"task_id": task_id, "state": "PENDING", "resumed": True}
 
     def cancel_task(self, task_id: str, tenant_id: Optional[str] = None) -> bool:

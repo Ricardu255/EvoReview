@@ -34,6 +34,12 @@ class TaskStorePort(ReviewStore, Protocol):
     ) -> None:
         ...
 
+    def record_submission_failure(
+        self, task_id: str, tenant_id: str, expected_resume_id: str, error: str,
+    ) -> bool:
+        """Return whether the pending round was failed or cancelled."""
+        ...
+
     def list_tasks(
         self, limit: int = 50, tenant_id: Optional[str] = None,
         state: str = "", repository: str = "",

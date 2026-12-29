@@ -203,6 +203,41 @@ class TaskLifecycleMixin(SqlStoreMixin):
                     event = TraceEvent(event.step, TaskState.CANCELLED, "Review cancelled", event.created_at)
             self._transition(conn, task_id, event)
 
+    def _next_trace_step(self, conn, task_id):
+        return conn.execute(self._sql(
+            "SELECT COALESCE(MAX(step),0)+1 AS next_step FROM trace_events WHERE task_id=?"
+        ), (task_id,)).fetchone()["next_step"]
+
+    def record_submission_failure(
+        self, task_id: str, tenant_id: str, expected_resume_id: str, error: str,
+    ) -> bool:
+        """Resolve a producer error only while its own round is still unclaimed."""
+        if not tenant_id:
+            return False
+        with self._transaction(write=True) as conn:
+            # Serialize with claim_execution and prepare_resume, even before
+            # the first owner exists. The initial round has the empty ID.
+            row = self._locked_task(conn, task_id, tenant_id)
+            if not row or row["state"] != TaskState.PENDING.value:
+                return False
+            value = decode_json(row["input_json"])
+            if (value.get("resume_id") or "") != expected_resume_id:
+                return False
+            if self._lock_execution_owner(conn, task_id) is not None:
+                return False
+
+            step = self._next_trace_step(conn, task_id)
+            if row["cancel_requested"]:
+                self._write_cancel(conn, task_id, TraceEvent(
+                    step, TaskState.CANCELLED, "Cancelled during queue submission", utc_now(),
+                ))
+            else:
+                action = "Resume" if expected_resume_id else "Queue"
+                self._write_fail(conn, task_id, error, TraceEvent(
+                    step, TaskState.FAILED, "%s delivery failed: %s" % (action, error), utc_now(),
+                ))
+            return True
+
     def request_cancel(self, task_id: str, tenant_id: Optional[str] = None) -> bool:
         with self._transaction(write=True) as conn:
             row = self._locked_task(conn, task_id, tenant_id)
@@ -216,9 +251,7 @@ class TaskLifecycleMixin(SqlStoreMixin):
             ), (True, now, task_id))
             # Paused tasks have no worker left to consume a cancellation.
             if row["state"] == TaskState.PAUSED_BUDGET.value:
-                step = conn.execute(self._sql(
-                    "SELECT COALESCE(MAX(step),0)+1 AS next_step FROM trace_events WHERE task_id=?"
-                ), (task_id,)).fetchone()["next_step"]
+                step = self._next_trace_step(conn, task_id)
                 self._transition(conn, task_id, TraceEvent(
                     step, TaskState.CANCELLED, "Cancelled while waiting for budget", now,
                 ))
@@ -325,9 +358,7 @@ class TaskLifecycleMixin(SqlStoreMixin):
         return cursor.rowcount > 0
 
     def _write_dead_letter_failure(self, conn, task_id, error):
-        step = conn.execute(self._sql(
-            "SELECT COALESCE(MAX(step),0)+1 AS next_step FROM trace_events WHERE task_id=?"
-        ), (task_id,)).fetchone()["next_step"]
+        step = self._next_trace_step(conn, task_id)
         event = TraceEvent(
             step, TaskState.FAILED,
             "Task entered the dead-letter queue: %s" % error, utc_now(),
