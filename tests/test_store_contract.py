@@ -557,6 +557,54 @@ class StoreContract:
         self.assertEqual("1", record["input"]["resume_id"])
         self.assertEqual(200, record["input"]["additional_budget_tokens"])
 
+    def test_resume_quota_follows_the_round_without_a_redis_intent(self):
+        task, tenant = _uid(), _uid()
+        self.store.create(task, "org/a", 1, {}, tenant)
+        self.store.save_task_payload(task, "diff")
+        day = utc_now()[:10]
+
+        def resume(previous, current):
+            return self.store.prepare_resume(
+                task, tenant, expected_state="PAUSED_BUDGET", previous_id=previous,
+                resume_id=current, additional_tokens=100, quota_defaults={"daily_reviews": 2},
+            )
+
+        self.store.transition(task, _trace(1, TaskState.PAUSED_BUDGET))
+        self.assertTrue(resume("", "first"))
+        self.store.transition(task, _trace(2, TaskState.PAUSED_BUDGET))
+        self.assertFalse(resume("", "stale"))
+        self.assertEqual(1, self.store.get_tenant_usage(tenant, day)["reviews"])
+        self.assertTrue(resume("first", "second"))
+        self.store.transition(task, _trace(3, TaskState.PAUSED_BUDGET))
+        with self.assertRaises(QuotaExceeded):
+            resume("second", "third")
+        row = self.store.get(task, tenant)
+        self.assertEqual("PAUSED_BUDGET", row["state"])
+        self.assertEqual("second", row["input"]["resume_id"])
+        self.assertEqual(200, row["input"]["additional_budget_tokens"])
+        self.assertEqual(2, self.store.get_tenant_usage(tenant, day)["reviews"])
+
+    def test_resume_rollback_restores_quota_without_a_redis_intent(self):
+        task, tenant = _uid(), _uid()
+        self.store.create(task, "org/a", 1, {}, tenant)
+        self.store.save_task_payload(task, "diff")
+        self.store.transition(task, _trace(1, TaskState.PAUSED_BUDGET))
+        before = self.store.get(task, tenant)
+        consume = self.store._consume_tenant_quota
+
+        def interrupt(*args, **kwargs):
+            self.assertTrue(consume(*args, **kwargs))
+            raise RuntimeError("interrupted after reservation")
+
+        with patch.object(self.store, "_consume_tenant_quota", side_effect=interrupt):
+            with self.assertRaisesRegex(RuntimeError, "interrupted after reservation"):
+                self.store.prepare_resume(
+                    task, tenant, expected_state="PAUSED_BUDGET", resume_id="next",
+                    additional_tokens=100, quota_defaults={},
+                )
+        self.assertEqual(before, self.store.get(task, tenant))
+        self.assertEqual(0, self.store.get_tenant_usage(tenant, utc_now()[:10])["reviews"])
+
     def test_cancellation_just_before_pause_wins(self):
         task = "race-" + _uid()
         self.store.create(task, "org/a", 1, {}, "a")

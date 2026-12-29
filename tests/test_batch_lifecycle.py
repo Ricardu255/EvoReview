@@ -2,13 +2,17 @@
 
 import os
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from unittest.mock import patch
 
 from agentic_fake import enable_agentic_service
 from evoagent.config import Settings
-from evoagent.domain.models import TaskState
+from evoagent.domain.models import TaskState, TraceEvent
+from evoagent.errors import QuotaExceeded
+from evoagent.time_utils import utc_now
 from evoagent.service import ReviewService
 
 
@@ -84,6 +88,56 @@ class BatchedLifecycleTests(unittest.TestCase):
             )
             self.assertEqual("PENDING", self.service.store.get(task_id)["state"])
             self.assertEqual(task_id, submit.call_args[0][0]["task_id"])
+
+    def test_concurrent_memory_resumes_charge_only_the_accepted_round(self):
+        service = self.service
+        store = service.store
+        tenant = "tenant-a"
+        service.quota.set_limits(tenant, daily_reviews=10)
+        task = service._create_task("org/a", DIFF, 1, "test", tenant)
+        store.transition(task, TraceEvent(1, TaskState.PAUSED_BUDGET, "paused", utc_now()))
+        before = service.quota.status(tenant)["usage"]["reviews"]
+        prepare = store.prepare_resume
+        both_ready = threading.Barrier(2, timeout=10)
+
+        def compete(*args, **kwargs):
+            # Both callers read the same paused round before either can commit.
+            both_ready.wait()
+            return prepare(*args, **kwargs)
+
+        def resume(tokens):
+            try:
+                self.assertTrue(service.resume_task(task, tenant, tokens)["resumed"])
+                return tokens
+            except ValueError as exc:
+                self.assertIn("task state changed", str(exc))
+                return 0
+
+        with patch.object(service.queue, "submit") as submit, \
+                patch.object(store, "prepare_resume", side_effect=compete), \
+                ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(resume, (1000, 2000)))
+        self.assertEqual(1, results.count(0))
+        submit.assert_called_once()
+        row = store.get(task, tenant)
+        self.assertEqual("PENDING", row["state"])
+        self.assertEqual(sum(results), row["input"]["additional_budget_tokens"])
+        self.assertEqual(row["input"]["resume_id"], submit.call_args.kwargs["message_id"])
+        self.assertEqual(before + 1, service.quota.status(tenant)["usage"]["reviews"])
+
+    def test_memory_resume_at_quota_keeps_the_paused_round(self):
+        service = self.service
+        tenant = "tenant-a"
+        service.quota.set_limits(tenant, daily_reviews=1)
+        task = service._create_task("org/a", DIFF, 1, "test", tenant)
+        service.store.transition(task, TraceEvent(1, TaskState.PAUSED_BUDGET, "paused", utc_now()))
+        before = service.store.get(task, tenant)
+        with patch.object(service.queue, "submit") as submit:
+            with self.assertRaises(QuotaExceeded):
+                service.resume_task(task, tenant, 1000)
+        submit.assert_not_called()
+        self.assertEqual(before, service.store.get(task, tenant))
+        self.assertEqual(1, service.quota.status(tenant)["usage"]["reviews"])
 
     def test_resume_rejects_invalid_top_ups(self):
         from evoagent.time_utils import utc_now

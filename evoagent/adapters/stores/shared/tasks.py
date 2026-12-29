@@ -351,10 +351,13 @@ class TaskLifecycleMixin(ReviewOutboxMixin):
                     "SELECT 1 FROM task_payloads WHERE task_id=?"
                 ), (task_id,)).fetchone():
                     raise ValueError("task payload is no longer available")
-                if quota_defaults is not None and not self._consume_tenant_quota(
-                    conn, tenant_id, utc_now()[:10], reviews=1, defaults=quota_defaults,
-                ):
-                    raise QuotaExceeded("tenant daily review, token or cost quota is exhausted")
+            # Charge the accepted round in this transaction for either queue.
+            # A stale caller above never competes for the tenant's last slot.
+            if quota_defaults is not None and not self._consume_tenant_quota(
+                conn, tenant_id, utc_now()[:10], reviews=1, defaults=quota_defaults,
+            ):
+                raise QuotaExceeded("tenant daily review, token or cost quota is exhausted")
+            if recover_delivery:
                 self._record_delivery(conn, task_id, resume_id)
             if resume_id:
                 value["resume_id"] = resume_id
