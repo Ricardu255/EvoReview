@@ -134,6 +134,10 @@ class JsonChatClient:
         if self.api_style == "anthropic":
             current_max_tokens = int(payload["max_tokens"])
         initial_max_tokens = current_max_tokens
+        transport_errors = (urllib.error.URLError, socket.timeout)
+        if ledger and ledger.active_budget(role):
+            # On Python 3.9 a bare TimeoutError is distinct from socket.timeout.
+            transport_errors += (TimeoutError,)
         for attempt in range(self.retries + 1):
             started = time.monotonic()
             delay = 0.0
@@ -148,6 +152,8 @@ class JsonChatClient:
                 headers=headers, method="POST",
             )
             try:
+                if ledger:
+                    ledger.raise_if_budget_exhausted(role)
                 with urllib.request.urlopen(request, timeout=self.timeout) as response:
                     raw = response.read(MAX_RESPONSE_BYTES + 1)
                     if len(raw) > MAX_RESPONSE_BYTES:
@@ -198,7 +204,7 @@ class JsonChatClient:
                 retryable = exc.code in RETRYABLE_HTTP_CODES
                 if retryable:
                     delay = self._retry_delay(attempt, self._retry_after(exc))
-            except (urllib.error.URLError, socket.timeout) as exc:
+            except transport_errors as exc:
                 last_message = "%s JSON request failed: %s" % (self.provider, exc)
                 retryable = True
                 delay = self._retry_delay(attempt)
@@ -212,7 +218,9 @@ class JsonChatClient:
                 )
                 # A generic failure can restart the execution node even
                 # when this client would not retry the request.
-                ledger.raise_if_budget_exhausted(role)
+                ledger.raise_if_budget_exhausted(
+                    role, delay if retryable and attempt < self.retries else 0.0,
+                )
             if not retryable or attempt >= self.retries:
                 break
             time.sleep(delay)

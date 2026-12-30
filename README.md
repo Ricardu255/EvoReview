@@ -351,6 +351,10 @@ For single-pass reviews, `EVOAGENT_AGENT_TOKEN_BUDGET` (default 8,000) is a soft
 
 Each new invocation gets its own allowance, including parallel assignments for the same role. The review ledger keeps prior usage across resumes. Calls without reported usage can leave the total below actual provider usage, so this limit cannot guarantee a maximum bill. Batched reviews have a separate metered task budget.
 
+In single-pass reviews, `EVOAGENT_AGENT_TIME_BUDGET_SECONDS` (default 60) starts when a role is invoked. Each new invocation gets a fresh timer, including a later Lead phase or work restarted after a resume. Context preparation, requests, retry delays and tools share the same timer within one invocation.
+
+At the deadline, the role stops starting model requests and tools. It skips a retry if the required delay would reach the deadline. Work already in flight can finish. A valid late answer is retained, and the trace records `time_budget_exceeded` with the configured seconds, elapsed milliseconds and overage in milliseconds. Reported usage still counts. This setting does not bound the total review duration or interrupt an active network call.
+
 Each accepted resume consumes one daily review slot, in addition to the original review. Both the in-memory queue and Redis Streams reserve that slot in the same database transaction as the new round and any budget increase. When two requests target the same paused round, only the winner consumes a slot. A quota denial leaves the task and budget unchanged.
 
 The slot counts once the transaction commits, even if queue submission later fails. Automatic retries of that round do not consume another slot. A later explicit resume of a failed, cancelled or newly paused task starts a new round.
