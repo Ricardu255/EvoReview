@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional
 from .context_manager import ContextManager
 from ..adapters.llm import JsonChatClient
 from .runtime import RuntimeBudgetExceeded, ToolRegistry
-from .telemetry import ExecutionLedger, RoleTokenBudget
+from .telemetry import ExecutionLedger, RoleBudget
 
 
 # A findings JSON smaller than this is likely to truncate mid-object and void
@@ -47,7 +47,7 @@ class BoundedRole:
         started = time.monotonic()
         observations: List[dict] = []
         lossless = getattr(self.client, "lossless", False)
-        budget = RoleTokenBudget(self.name, self.token_budget)
+        budget = RoleBudget(self.name, self.token_budget, started + self.time_budget)
         if lossless:
             starting_tokens = sum(
                 item.input_tokens + item.output_tokens
@@ -110,6 +110,7 @@ class BoundedRole:
                 )
             else:
                 with ledger.track_budget(budget):
+                    ledger.raise_if_budget_exhausted(self.name)
                     try:
                         action = self.client.complete_json(
                             self.name, self.prompt, request, ledger,
@@ -121,6 +122,14 @@ class BoundedRole:
                                 self.name, "token_budget_exceeded", step=step,
                                 token_budget=budget.limit, tokens_used=budget.used,
                                 over_by=budget.used - budget.limit,
+                            )
+                        now = time.monotonic()
+                        if now > budget.deadline:
+                            ledger.trace(
+                                self.name, "time_budget_exceeded", step=step,
+                                time_budget_seconds=self.time_budget,
+                                duration_ms=int((now - started) * 1000),
+                                over_by_ms=int((now - budget.deadline) * 1000),
                             )
             kind = str(action.get("action", "")).strip().lower()
             if kind not in {"tool", "final"} and isinstance(action.get("content"), dict):
@@ -144,14 +153,16 @@ class BoundedRole:
                     "%s returned an invalid action: %s"
                     % (self.name, json.dumps(action, ensure_ascii=False, default=str)[:300])
                 )
-            if not lossless and budget.used >= budget.limit:
+            tool_name = str(action.get("tool", ""))
+            arguments = action.get("arguments") or {}
+            if not lossless and (
+                budget.used >= budget.limit or time.monotonic() >= budget.deadline
+            ):
                 ledger.trace(
                     self.name, "budget_exhausted", step=step,
                     tokens_used=budget.used,
                 )
                 raise RuntimeBudgetExceeded("%s budget exhausted" % self.name)
-            tool_name = str(action.get("tool", ""))
-            arguments = action.get("arguments") or {}
             try:
                 value = tools.invoke(tool_name, arguments)
                 observation = {

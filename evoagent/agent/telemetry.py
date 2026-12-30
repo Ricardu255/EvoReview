@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 import threading
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from .runtime import RuntimeBudgetExceeded
 
@@ -35,9 +35,10 @@ class ToolCall:
 
 
 @dataclass
-class RoleTokenBudget:
+class RoleBudget:
     role: str
     limit: int
+    deadline: float
     used: int = 0
 
 
@@ -58,7 +59,7 @@ class ExecutionLedger:
         self._active = threading.local()
 
     @contextmanager
-    def track_budget(self, budget: RoleTokenBudget):
+    def track_budget(self, budget: RoleBudget):
         previous = getattr(self._active, "budget", None)
         self._active.budget = budget
         try:
@@ -66,10 +67,17 @@ class ExecutionLedger:
         finally:
             self._active.budget = previous
 
-    def raise_if_budget_exhausted(self, role: str) -> None:
+    def active_budget(self, role: str) -> Optional[RoleBudget]:
         budget = getattr(self._active, "budget", None)
-        if budget and budget.role == role and budget.used >= budget.limit:
-            raise RuntimeBudgetExceeded("%s token budget exhausted" % role)
+        return budget if budget is not None and budget.role == role else None
+
+    def raise_if_budget_exhausted(self, role: str, delay: float = 0.0) -> None:
+        budget = self.active_budget(role)
+        if budget is not None:
+            if budget.used >= budget.limit:
+                raise RuntimeBudgetExceeded("%s token budget exhausted" % role)
+            if time.monotonic() + delay >= budget.deadline:
+                raise RuntimeBudgetExceeded("%s time budget exhausted" % role)
 
     def estimate_cost(self, input_tokens: int, output_tokens: int) -> float:
         return round(
@@ -95,8 +103,8 @@ class ExecutionLedger:
         )
         with self._lock:
             self.model_calls.append(call)
-            active = getattr(self._active, "budget", None)
-            if active is not None and active.role == role:
+            active = self.active_budget(role)
+            if active is not None:
                 active.used += input_tokens + output_tokens
 
     def record_tool(
