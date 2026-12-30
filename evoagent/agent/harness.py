@@ -4,7 +4,7 @@ from typing import Any, Dict, Optional, TypedDict
 
 from ..domain.diff_parser import ParsedDiff, parse_unified_diff
 from ..domain.models import ChangedLine, Finding, ReviewReport, Severity, TaskState, TraceEvent
-from .lead_session import has_failed_initial_worker
+from .lead_session import has_failed_worker
 from .reviewers import Reviewer
 from .runtime import (
     AgentRuntime, RuntimeBudgetExceeded, RuntimeCancelled, RuntimeNode,
@@ -120,7 +120,7 @@ class ReviewHarness:
 
     def _restore_state(self, task_id: str) -> TaskState:
         checkpoints = self.store.load_checkpoints(task_id)
-        if has_failed_initial_worker(checkpoints):
+        if has_failed_worker(checkpoints):
             # A pre-upgrade crash can leave both outputs marked complete.
             # Invalidate the report first so another crash is safe.
             for name in ("reviewing", "executing"):
@@ -128,7 +128,7 @@ class ReviewHarness:
                 if cached and cached.get("status") == "completed":
                     self.store.save_checkpoint(
                         task_id, name, {}, "failed", cached["attempt"],
-                        "Incomplete initial worker review",
+                        "Incomplete worker review",
                     )
         for name in reversed(self.node_order):
             if checkpoints.get(name, {}).get("status") == "completed":
