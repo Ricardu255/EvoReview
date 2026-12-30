@@ -343,6 +343,10 @@ Prompt versions, evaluation samples, evolution runs, and dead-letter operations 
 
 The default batched engine runs review workers serially so they reserve tokens in a predictable order. When a review reaches `PAUSED_BUDGET`, open it in the task console to add tokens or cancel. The API accepts `POST /v1/tasks/{id}/resume` with `{"additional_tokens": 40000}` (1–1,000,000 tokens per top-up). Send `{}` to resume a failed or cancelled review without a top-up. A successful enqueue only acknowledges delivery to the queue. Check task status for completion.
 
+On startup, a single process using the in-memory queue and a configured model can recover interrupted single-pass reviews even when the engine marker is absent. Recovery needs the saved diff and evidence of queue delivery, such as the stored queue target, a resume ID or an execution claim. It reuses the same review round and completed checkpoints without consuming another daily review slot. Unfinished work may run again and incur model usage.
+
+Inspect records with missing or mismatched input, an unknown engine or unclear delivery history manually. Startup skips those single-pass reviews and shadow copies. Redis deployments use the stream and recorded delivery intents described above. They do not scan old reviews for replay.
+
 In the single-pass engine, all initial assignments and requested revisions must succeed before publication. A failed revision leaves the original findings in the checkpoint. Retries reuse completed work and only a successful revision can replace the original result. If retries run out, the task fails without publishing a report or posting a comment.
 
 Resuming an interrupted review discards any draft based on failed work. If an older version already overwrote a finding with a failed revision, the affected assignment runs again before revision. Previously successful tasks keep their reports.

@@ -4,10 +4,11 @@ from typing import Any, Dict, Optional, TypedDict
 
 from ..domain.diff_parser import ParsedDiff, parse_unified_diff
 from ..domain.models import ChangedLine, Finding, ReviewReport, Severity, TaskState, TraceEvent
+from ..errors import TaskCancelled
 from .lead_session import has_failed_worker
 from .reviewers import Reviewer
 from .runtime import (
-    AgentRuntime, RuntimeBudgetExceeded, RuntimeCancelled, RuntimeNode,
+    AgentRuntime, RuntimeBudgetExceeded, RuntimeNode,
 )
 from ..ports.stores import StoreProtocol
 from ..time_utils import utc_now
@@ -45,7 +46,6 @@ class RuntimeState(TypedDict, total=False):
 
 
 BudgetExceeded = RuntimeBudgetExceeded
-TaskCancelled = RuntimeCancelled
 
 
 class ReviewHarness:

@@ -28,8 +28,7 @@ class SqliteTaskStoreMixin(TaskLifecycleMixin):
                 self._write_succeed(conn, task_id, report, event)
             return
         with self._transaction(write=True) as conn:
-            self._require_execution_owner(conn, task_id, execution_token)
-            self._write_succeed(conn, task_id, report, event)
+            self._succeed_owned(conn, task_id, report, event, execution_token)
 
     @staticmethod
     def _write_fail(conn, task_id, error, event):
@@ -214,24 +213,6 @@ class SqliteTaskStoreMixin(TaskLifecycleMixin):
         with self._connect() as conn:
             row = conn.execute("SELECT cancel_requested FROM tasks WHERE id=?", (task_id,)).fetchone()
         return bool(row and row["cancel_requested"])
-
-    def interrupted_tasks(self) -> list:
-        """Batched-engine tasks stuck in a non-terminal state after a restart.
-
-        Budget-paused tasks are excluded: resuming them needs an explicit
-        additional token grant, not an automatic redelivery.
-        """
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT id FROM tasks WHERE state IN (?,?,?,?) "
-                "AND json_extract(input_json,'$.review_engine') IS NOT NULL "
-                "ORDER BY created_at",
-                (
-                    TaskState.PENDING.value, TaskState.PLANNING.value,
-                    TaskState.EXECUTING.value, TaskState.REVIEWING.value,
-                ),
-            ).fetchall()
-        return [row["id"] for row in rows]
 
     def cancel(
         self, task_id: str, event: TraceEvent,

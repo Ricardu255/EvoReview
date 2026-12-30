@@ -1,4 +1,5 @@
 """Compatibility facade for the review application services."""
+import hashlib
 import logging
 from threading import Event, Timer
 from typing import Any, Dict, Optional
@@ -258,12 +259,12 @@ class ReviewService:
     # Startup recovery for tasks orphaned by a crash of the local worker.
 
     def _recover_local_tasks(self):
-        pending = self.store.interrupted_tasks()
+        pending = dict.fromkeys(self.store.interrupted_tasks())
         if not pending:
             return
 
         def recover():
-            for task_id in pending:
+            for task_id, expected_id in list(pending.items()):
                 try:
                     task = self.store.get(task_id)
                 except Exception:
@@ -274,7 +275,14 @@ class ReviewService:
                 }:
                     continue
                 task_input = task.get("input") or {}
+                message_id = task_input.get("resume_id") or task_id
+                if expected_id is not None and message_id != expected_id:
+                    continue
+                pending[task_id] = message_id
+                single_pass = not task_input.get("review_engine")
                 try:
+                    if single_pass and not self._has_original_diff(task_id, task_input):
+                        continue
                     self.queue.submit({
                         "task_id": task_id,
                         "repository": task["repository"],
@@ -283,16 +291,30 @@ class ReviewService:
                         "installation_id": task_input.get("installation_id"),
                         "tenant_id": task.get("tenant_id") or "default",
                         "resume_id": task_input.get("resume_id"),
-                    }, message_id=task_input.get("resume_id") or task_id)
+                    }, message_id=message_id)
+                    if single_pass:
+                        del pending[task_id]
                 except Exception:
                     logger.exception("failed to resubmit interrupted task %s", task_id)
 
         recover()
+        if not pending:
+            return
         # A crashed worker's last delivery claim may still look alive at
         # startup; try once more after the claim lease has certainly expired.
         self._recover_timer = Timer(31, recover)
         self._recover_timer.daemon = True
         self._recover_timer.start()
+
+    def _has_original_diff(self, task_id, task_input):
+        diff = self.store.get_task_payload(task_id)
+        if not diff:
+            return False
+        raw = diff.encode("utf-8")
+        if task_input.get("diff_bytes", len(raw)) != len(raw):
+            return False
+        digest = task_input.get("diff_sha256")
+        return digest is None or hashlib.sha256(raw).hexdigest() == digest
 
     @property
     def repository_roots(self):

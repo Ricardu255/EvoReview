@@ -3,7 +3,8 @@ import json
 from typing import Any, Dict, Optional
 
 from ....domain.models import TaskState, TraceEvent
-from ....errors import ExecutionOwnershipLost, QuotaExceeded, ReviewRequestConflict
+from ....domain.modes import BATCHED_ENGINE
+from ....errors import ExecutionOwnershipLost, QuotaExceeded, ReviewRequestConflict, TaskCancelled
 from ....ports.execution import (
     CLAIMED, DeadLetterResult, DEAD_LETTER_ALREADY_FAILED,
     DEAD_LETTER_APPLIED, DEAD_LETTER_NOT_FOUND, DEAD_LETTER_OWNED_CONFLICT,
@@ -32,6 +33,45 @@ TERMINAL_STATES = {
 
 
 class TaskLifecycleMixin(ReviewOutboxMixin):
+    def interrupted_tasks(self) -> list:
+        """Find active local reviews without treating synchronous work as queued."""
+        query = self._sql(
+            "SELECT t.id, t.input_json, "
+            "EXISTS (SELECT 1 FROM task_payloads p WHERE p.task_id=t.id) AS has_payload, "
+            "EXISTS (SELECT 1 FROM checkpoints c WHERE c.task_id=t.id AND c.node=?) AS has_owner "
+            "FROM tasks t WHERE t.state IN (?,?,?,?) ORDER BY t.created_at"
+        )
+        with self._connect() as conn:
+            rows = conn.execute(query, (
+                EXECUTION_OWNER_NODE,
+                TaskState.PENDING.value, TaskState.PLANNING.value,
+                TaskState.EXECUTING.value, TaskState.REVIEWING.value,
+            )).fetchall()
+
+        interrupted = []
+        for row in rows:
+            try:
+                data = decode_json(row["input_json"])
+            except ValueError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            # A shadow copy inherits its parent's delivery metadata.
+            if data.get("source") == "shadow" or data.get("primary_task_id"):
+                continue
+            engine = data.get("review_engine")
+            if engine == BATCHED_ENGINE:
+                interrupted.append(row["id"])
+                continue
+            if engine not in (None, "") or not row["has_payload"] or data.get("diff_pending"):
+                continue
+            # Enqueue persists both target keys even for a local API request
+            # with no GitHub destination. Older workers may only leave a claim.
+            if (("github_issue_url" in data and "installation_id" in data)
+                    or data.get("resume_id") or row["has_owner"]):
+                interrupted.append(row["id"])
+        return interrupted
+
     def create(
         self, task_id: str, repository: str, pull_request: Optional[int],
         payload: Dict[str, Any], tenant_id: str = "default",
@@ -133,7 +173,7 @@ class TaskLifecycleMixin(ReviewOutboxMixin):
 
     def _require_execution_owner(self, conn, task_id, execution_token):
         # Every fenced write locks the stable task row before the owner row.
-        self._locked_task(conn, task_id)
+        task = self._locked_task(conn, task_id)
         owner = self._execution_owner_state(conn, task_id, lock=True)
         durable_epoch = self._queue_epoch_value(conn)
         owner_epoch = int(owner.get("epoch") or 0)
@@ -145,6 +185,15 @@ class TaskLifecycleMixin(ReviewOutboxMixin):
             raise ExecutionOwnershipLost(
                 "execution ownership was lost for task %s" % task_id
             )
+        return task
+
+    def _succeed_owned(self, conn, task_id, report, event, execution_token):
+        task = self._require_execution_owner(conn, task_id, execution_token)
+        # A fully checkpointed draft skips the runtime's per-node cancellation
+        # checks. Serialize its publication with request_cancel on the task row.
+        if task["cancel_requested"] and not decode_json(task["input_json"]).get("review_engine"):
+            raise TaskCancelled("Task was cancelled")
+        self._write_succeed(conn, task_id, report, event)
 
     def _require_no_execution_owner(self, conn, task_id):
         self._locked_task(conn, task_id)

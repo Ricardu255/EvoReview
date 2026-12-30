@@ -4,7 +4,7 @@ import logging
 import uuid
 from typing import Any, Callable, Dict, Optional
 
-from ..errors import ExecutionOwnershipLost, PermanentTaskError
+from ..errors import ExecutionOwnershipLost, PermanentTaskError, TaskCancelled
 from ..domain.finding_identity import canonical_identity
 from ..domain.models import TaskState
 from ..domain.modes import BATCHED_ENGINE
@@ -191,11 +191,8 @@ class ReviewExecutionService:
             if (claim.status == TERMINAL_DUPLICATE and redis_delivery
                     and self.settings.auto_post_review):
                 self.comments.recover_pending(task_id, tenant_id, resume_id)
-            _set_delivery_outcome(
-                OUTCOME_TERMINAL_NOOP
-                if claim.status in {TERMINAL_DUPLICATE, STALE_ROUND}
-                else OUTCOME_DEFERRED
-            )
+            terminal = claim.status in {TERMINAL_DUPLICATE, STALE_ROUND}
+            _set_delivery_outcome(OUTCOME_TERMINAL_NOOP if terminal else OUTCOME_DEFERRED)
             return
         try:
             diff = load_queued_diff(
@@ -213,6 +210,7 @@ class ReviewExecutionService:
             return
         task_input = task.get("input") or {}
         engine = task_input.get("review_engine")
+        lane = task_input.get("release_lane", "stable")
         issue_url = task_input.get("github_issue_url", payload.get("github_issue_url"))
         post_comment = self.settings.auto_post_review and bool(issue_url)
         try:
@@ -237,7 +235,6 @@ class ReviewExecutionService:
                 return
             if task["state"] != TaskState.SUCCESS.value:
                 self.metrics.inc("reviews_total")
-            lane = (task.get("input") or {}).get("release_lane", "stable")
             if task["state"] != TaskState.SUCCESS.value or engine == BATCHED_ENGINE:
                 try:
                     self.releases.observe(tenant_id, "llm-review", False, lane)
@@ -246,12 +243,14 @@ class ReviewExecutionService:
         except ExecutionOwnershipLost:
             _set_delivery_outcome(OUTCOME_DEFERRED)
             return
+        except TaskCancelled:
+            # The queue acknowledges cancellation without failure alerts.
+            raise
         except Exception as exc:
             if delivery_lost() or not self.store.execution_owned(task_id, execution_token):
                 _set_delivery_outcome(OUTCOME_DEFERRED)
                 return
             self.metrics.inc("reviews_failed_total")
-            lane = (task.get("input") or {}).get("release_lane", "stable")
             if task["state"] != TaskState.SUCCESS.value:
                 try:
                     self.releases.observe(tenant_id, "llm-review", True, lane)
