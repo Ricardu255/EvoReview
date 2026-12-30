@@ -347,6 +347,10 @@ In the single-pass engine, all initial assignments and requested revisions must 
 
 Resuming an interrupted review discards any draft based on failed work. If an older version already overwrote a finding with a failed revision, the affected assignment runs again before revision. Previously successful tasks keep their reports.
 
+For single-pass reviews, `EVOAGENT_AGENT_TOKEN_BUDGET` (default 8,000) is a soft limit per role invocation. Input and output tokens reported by the provider count across steps and retries, including unusable responses. Once the limit is reached, that invocation cannot request another completion or run another tool. A valid final answer is retained even if the last call crosses the limit. The execution trace records `token_budget_exceeded` with the limit, tokens used and overage.
+
+Each new invocation gets its own allowance, including parallel assignments for the same role. The review ledger keeps prior usage across resumes. Calls without reported usage can leave the total below actual provider usage, so this limit cannot guarantee a maximum bill. Batched reviews have a separate metered task budget.
+
 Each accepted resume consumes one daily review slot, in addition to the original review. Both the in-memory queue and Redis Streams reserve that slot in the same database transaction as the new round and any budget increase. When two requests target the same paused round, only the winner consumes a slot. A quota denial leaves the task and budget unchanged.
 
 The slot counts once the transaction commits, even if queue submission later fails. Automatic retries of that round do not consume another slot. A later explicit resume of a failed, cancelled or newly paused task starts a new round.
