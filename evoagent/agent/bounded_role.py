@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional
 from .context_manager import ContextManager
 from ..adapters.llm import JsonChatClient
 from .runtime import RuntimeBudgetExceeded, ToolRegistry
-from .telemetry import ExecutionLedger
+from .telemetry import ExecutionLedger, RoleTokenBudget
 
 
 # A findings JSON smaller than this is likely to truncate mid-object and void
@@ -46,20 +46,25 @@ class BoundedRole:
     ) -> Dict[str, Any]:
         started = time.monotonic()
         observations: List[dict] = []
-        starting_tokens = sum(
-            item.input_tokens + item.output_tokens
-            for item in ledger.model_calls if item.role == self.name
-        )
+        lossless = getattr(self.client, "lossless", False)
+        budget = RoleTokenBudget(self.name, self.token_budget)
+        if lossless:
+            starting_tokens = sum(
+                item.input_tokens + item.output_tokens
+                for item in ledger.model_calls if item.role == self.name
+            )
         ledger.trace(
             self.name, "started", token_budget=self.token_budget,
             time_budget_seconds=self.time_budget, tools=tools.names(),
         )
         for step in range(1, self.max_steps + 1):
             elapsed = time.monotonic() - started
-            used = sum(
-                item.input_tokens + item.output_tokens
-                for item in ledger.model_calls if item.role == self.name
-            ) - starting_tokens
+            used = budget.used
+            if lossless:
+                used = sum(
+                    item.input_tokens + item.output_tokens
+                    for item in ledger.model_calls if item.role == self.name
+                ) - starting_tokens
             if elapsed >= self.time_budget or used >= self.token_budget:
                 ledger.trace(self.name, "budget_exhausted", step=step, tokens_used=used)
                 raise RuntimeBudgetExceeded("%s budget exhausted" % self.name)
@@ -81,7 +86,6 @@ class BoundedRole:
                     ledger.trace(
                         self.name, "working_memory_unavailable", error=str(exc)[:500],
                     )
-            lossless = getattr(self.client, "lossless", False)
             managed, context_stats = self.context_manager.build_managed_context(
                 current_context, tools.catalog(), observations,
                 max(0, self.token_budget - used),
@@ -105,10 +109,19 @@ class BoundedRole:
                     self.token_budget - used, allow_tools=bool(tools.names()),
                 )
             else:
-                action = self.client.complete_json(
-                    self.name, self.prompt, request, ledger,
-                    max_tokens=output_allowance,
-                )
+                with ledger.track_budget(budget):
+                    try:
+                        action = self.client.complete_json(
+                            self.name, self.prompt, request, ledger,
+                            max_tokens=output_allowance,
+                        )
+                    finally:
+                        if budget.used > budget.limit:
+                            ledger.trace(
+                                self.name, "token_budget_exceeded", step=step,
+                                token_budget=budget.limit, tokens_used=budget.used,
+                                over_by=budget.used - budget.limit,
+                            )
             kind = str(action.get("action", "")).strip().lower()
             if kind not in {"tool", "final"} and isinstance(action.get("content"), dict):
                 # Some models echo the response_format spec as an outer
@@ -131,6 +144,12 @@ class BoundedRole:
                     "%s returned an invalid action: %s"
                     % (self.name, json.dumps(action, ensure_ascii=False, default=str)[:300])
                 )
+            if not lossless and budget.used >= budget.limit:
+                ledger.trace(
+                    self.name, "budget_exhausted", step=step,
+                    tokens_used=budget.used,
+                )
+                raise RuntimeBudgetExceeded("%s budget exhausted" % self.name)
             tool_name = str(action.get("tool", ""))
             arguments = action.get("arguments") or {}
             try:

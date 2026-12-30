@@ -138,6 +138,7 @@ class JsonChatClient:
             started = time.monotonic()
             delay = 0.0
             retryable = False
+            usage = {}
             request_payload = dict(payload)
             if current_max_tokens and current_max_tokens != initial_max_tokens:
                 request_payload["max_tokens"] = int(current_max_tokens)
@@ -155,6 +156,12 @@ class JsonChatClient:
                             % MAX_RESPONSE_BYTES
                         )
                     body = json.loads(raw.decode("utf-8"))
+                # Usage belongs to this attempt even if the completion cannot
+                # be parsed. Never reuse it after a transport failure.
+                if not isinstance(body, dict):
+                    raise ValueError("model response is not an object")
+                if isinstance(body.get("usage"), dict):
+                    usage = body["usage"]
                 content, finish_reason = self._extract_content(body)
                 try:
                     result = parse_model_json(content, finish_reason)
@@ -169,7 +176,9 @@ class JsonChatClient:
                         current_max_tokens = min(
                             MAX_OUTPUT_TOKEN_CAP, int(current_max_tokens) * 2,
                         )
-                    elif content is None or not content.strip():
+                    elif content is None or (
+                        isinstance(content, str) and not content.strip()
+                    ):
                         # Degenerate empty or whitespace-only response: a
                         # plain retry (budget escalation cannot fix an
                         # empty answer).
@@ -177,7 +186,7 @@ class JsonChatClient:
                 else:
                     if ledger:
                         ledger.record_model(
-                            role, self.provider, self.model, body.get("usage") or {},
+                            role, self.provider, self.model, usage,
                             int((time.monotonic() - started) * 1000), True,
                         )
                     return result
@@ -198,9 +207,12 @@ class JsonChatClient:
                 last_message = "%s JSON request failed: %s" % (self.provider, exc)
             if ledger:
                 ledger.record_model(
-                    role, self.provider, self.model, {},
+                    role, self.provider, self.model, usage,
                     int((time.monotonic() - started) * 1000), False, last_message,
                 )
+                # A generic failure can restart the execution node even
+                # when this client would not retry the request.
+                ledger.raise_if_budget_exhausted(role)
             if not retryable or attempt >= self.retries:
                 break
             time.sleep(delay)
@@ -267,7 +279,11 @@ class JsonChatClient:
             stop = str(body.get("stop_reason") or "")
             return content, {"max_tokens": "length"}.get(stop, stop)
         choice = (body.get("choices") or [{}])[0]
+        if not isinstance(choice, dict):
+            raise ValueError("model choice is not an object")
         message = choice.get("message") or {}
+        if not isinstance(message, dict):
+            raise ValueError("model message is not an object")
         return message.get("content"), str(choice.get("finish_reason") or "")
 
     @staticmethod

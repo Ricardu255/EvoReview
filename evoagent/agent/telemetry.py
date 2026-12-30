@@ -1,8 +1,11 @@
 """Per-review accounting for real model/tool calls and complete agent traces."""
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 import threading
 import time
 from typing import Any, Dict, List
+
+from .runtime import RuntimeBudgetExceeded
 
 
 @dataclass
@@ -31,6 +34,13 @@ class ToolCall:
     end_ms: int = 0
 
 
+@dataclass
+class RoleTokenBudget:
+    role: str
+    limit: int
+    used: int = 0
+
+
 class ExecutionLedger:
     def __init__(
         self, mode: str, input_cost_per_million: float = 0.0,
@@ -44,6 +54,22 @@ class ExecutionLedger:
         self.tool_calls: List[ToolCall] = []
         self.agent_traces: Dict[str, List[Dict[str, Any]]] = {}
         self._lock = threading.Lock()
+        # Parallel assignments can use the same role and share this ledger.
+        self._active = threading.local()
+
+    @contextmanager
+    def track_budget(self, budget: RoleTokenBudget):
+        previous = getattr(self._active, "budget", None)
+        self._active.budget = budget
+        try:
+            yield
+        finally:
+            self._active.budget = previous
+
+    def raise_if_budget_exhausted(self, role: str) -> None:
+        budget = getattr(self._active, "budget", None)
+        if budget and budget.role == role and budget.used >= budget.limit:
+            raise RuntimeBudgetExceeded("%s token budget exhausted" % role)
 
     def estimate_cost(self, input_tokens: int, output_tokens: int) -> float:
         return round(
@@ -69,6 +95,9 @@ class ExecutionLedger:
         )
         with self._lock:
             self.model_calls.append(call)
+            active = getattr(self._active, "budget", None)
+            if active is not None and active.role == role:
+                active.used += input_tokens + output_tokens
 
     def record_tool(
         self, role: str, tool: str, arguments: Dict[str, Any], ok: bool,
