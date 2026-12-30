@@ -29,14 +29,15 @@ _STATE_FIELDS = _DELEGATION_FIELDS | {
 }
 
 
-def has_failed_initial_worker(checkpoints: Dict[str, Any]) -> bool:
+def has_failed_worker(checkpoints: Dict[str, Any]) -> bool:
     state = (checkpoints.get(CHECKPOINT_NAME) or {}).get("state") or {}
     if state.get("protocol") != PROTOCOL:
         return False
-    results = (state.get("session") or {}).get("worker_results") or {}
+    session = state.get("session") or {}
     return any(
-        result.get("status") == "failed" and not result.get("revision_round")
-        for result in results.values()
+        result.get("status") == "failed"
+        for field in ("worker_results", "revision_results")
+        for result in (session.get(field) or {}).values()
     )
 
 
@@ -77,14 +78,33 @@ class LeadSession:
             ledger.restore(state["execution"])
         restored = state.get("session") or {}
         fields = _STATE_FIELDS
-        if has_failed_initial_worker(checkpoints):
+        worker_results = restored.get("worker_results") or {}
+        revision_results = restored.get("revision_results") or {}
+        failed_initial = any(
+            result.get("status") == "failed" and not result.get("revision_round")
+            for result in worker_results.values()
+        )
+        if failed_initial:
             # Older versions could finalize an incomplete review. Only the
             # delegation and successful first-round work are safe to reuse.
             fields = _DELEGATION_FIELDS
             session.phase = "delegated"
             session.worker_results = {
-                key: result for key, result in restored["worker_results"].items()
+                key: result for key, result in worker_results.items()
                 if result.get("status") == "completed" and not result.get("revision_round")
+            }
+        elif has_failed_worker(checkpoints):
+            # An unpromoted failure leaves the first result intact. Older
+            # checkpoints may have overwritten it, so rerun any missing work.
+            fields = _DELEGATION_FIELDS | {"lead_assessments"}
+            session.phase = "workers-completed"
+            session.worker_results = {
+                key: result for key, result in worker_results.items()
+                if result.get("status") == "completed"
+            }
+            session.revision_results = {
+                key: result for key, result in revision_results.items()
+                if result.get("status") == "completed"
             }
         for key, value in restored.items():
             if key in fields:

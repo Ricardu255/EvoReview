@@ -148,25 +148,23 @@ class AssignmentRunner(RuntimeBackref):
                         for waiting in futures:
                             waiting.cancel()
                         continue
-                    if revision_round == 0:
-                        if isinstance(exc, (RuntimeCancelled, ExecutionOwnershipLost)):
-                            raise
-                        # Drain parallel workers and checkpoint their findings before
-                        # failing the node. Provider messages may contain private input.
-                        error = "Initial %s worker failed (%s)" % (
-                            assignment["worker"], type(exc).__name__,
-                        )
-                        # A concurrent transient error must not trigger a retry
-                        # after an exhausted budget or invalid response.
-                        if isinstance(exc, RuntimeBudgetExceeded):
-                            failure = RuntimeBudgetExceeded(error)
-                        elif isinstance(exc, ValueError):
-                            if not isinstance(failure, RuntimeBudgetExceeded):
-                                failure = ValueError(error)
-                        elif failure is None:
-                            failure = RuntimeError(error)
-                    else:
-                        error = str(exc)[:1000]
+                    if isinstance(exc, (RuntimeCancelled, ExecutionOwnershipLost)):
+                        raise
+                    # Drain parallel workers and checkpoint their findings before
+                    # failing the node. Provider messages may contain private input.
+                    error = "%s %s worker failed (%s)" % (
+                        "Revision" if revision_round else "Initial",
+                        assignment["worker"], type(exc).__name__,
+                    )
+                    # A concurrent transient error must not trigger a retry
+                    # after an exhausted budget or invalid response.
+                    if isinstance(exc, RuntimeBudgetExceeded):
+                        failure = RuntimeBudgetExceeded(error)
+                    elif isinstance(exc, ValueError):
+                        if not isinstance(failure, RuntimeBudgetExceeded):
+                            failure = ValueError(error)
+                    elif failure is None:
+                        failure = RuntimeError(error)
                     result = {
                         "assignment_id": assignment["assignment_id"],
                         "run_id": run_id, "worker": assignment["worker"],
