@@ -367,7 +367,11 @@ Each explicit resume uses a new delivery ID and keeps the original task and comp
 
 ### Data Retention
 
-Set `EVOAGENT_TASK_DATA_RETENTION_DAYS` to a positive number to periodically remove raw diff payloads, checkpoints, and collaboration messages from successful, failed, or cancelled tasks older than that window. Task rows, final reports, and trace events remain for audit.
+Set `EVOAGENT_TASK_DATA_RETENTION_DAYS` to a positive number to periodically remove raw diffs, checkpoints and collaboration messages. The window starts when the latest review round succeeds, fails or is cancelled. Cleanup runs only after the full window has elapsed. A review created 60 days ago that fails today keeps its input for another 30 days under a 30-day policy.
+
+Resuming a review protects its data while it runs. When that round ends, a new window starts. Later metadata edits do not extend it. Cleanup skips active and budget-paused tasks and records without a matching final trace event. Task rows, final reports and traces remain for audit.
+
+If cleanup removes the diff before a resume takes effect, the resume is rejected without charging a review slot or sending a queue message.
 
 Three independent opt-in windows cover the remaining metadata:
 

@@ -89,6 +89,30 @@ class BatchedLifecycleTests(unittest.TestCase):
             self.assertEqual("PENDING", self.service.store.get(task_id)["state"])
             self.assertEqual(task_id, submit.call_args[0][0]["task_id"])
 
+    def test_local_resume_does_not_charge_if_retention_wins(self):
+        tenant = "tenant-a"
+        store = self.service.store
+        task = self.service._create_task("org/a", DIFF, 1, "test", tenant)
+        store.fail(task, "failed", TraceEvent(1, TaskState.FAILED, "failed", utc_now()))
+        before = self.service.quota.status(tenant)["usage"]["reviews"]
+        prepare = store.prepare_resume
+
+        def purge_then_resume(*args, **kwargs):
+            # The service read the task, but cleanup wins the task lock.
+            counts = store.purge_expired_task_data("2999-01-01T00:00:00+00:00")
+            self.assertEqual(1, counts["task_payloads"])
+            return prepare(*args, **kwargs)
+
+        with patch.object(store, "prepare_resume", side_effect=purge_then_resume), \
+                patch.object(self.service.queue, "submit") as submit:
+            with self.assertRaisesRegex(ValueError, "payload is no longer available"):
+                self.service.resume_task(task, tenant)
+        submit.assert_not_called()
+        self.assertEqual(before, self.service.quota.status(tenant)["usage"]["reviews"])
+        row = store.get(task, tenant)
+        self.assertEqual("FAILED", row["state"])
+        self.assertNotIn("resume_id", row["input"])
+
     def test_concurrent_memory_resumes_charge_only_the_accepted_round(self):
         service = self.service
         store = service.store

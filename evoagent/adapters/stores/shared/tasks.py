@@ -379,6 +379,7 @@ class TaskLifecycleMixin(ReviewOutboxMixin):
         self, task_id: str, tenant_id: str, *, expected_state: Optional[str] = None,
         previous_id: str = "", resume_id: str = "", additional_tokens: int = 0,
         recover_delivery: bool = False, quota_defaults: Optional[Dict[str, Any]] = None,
+        require_payload: bool = False,
     ) -> bool:
         with self._transaction(write=True) as conn:
             # Lock order task-row -> owner-row, matching claims and fenced writes.
@@ -393,9 +394,11 @@ class TaskLifecycleMixin(ReviewOutboxMixin):
                 row["state"] != expected_state or value.get("resume_id", "") != previous_id
             ):
                 return False
-            if recover_delivery:
-                if not resume_id:
-                    raise ValueError("a delivery requires a new resume ID")
+            if recover_delivery and not resume_id:
+                raise ValueError("a delivery requires a new resume ID")
+            # Both queues must still have input when admitting a new round.
+            # Retention takes the same task lock before deleting the payload.
+            if require_payload or recover_delivery:
                 if not conn.execute(self._sql(
                     "SELECT 1 FROM task_payloads WHERE task_id=?"
                 ), (task_id,)).fetchone():
