@@ -83,6 +83,101 @@ class StoreContract:
         }
         self.assertEqual({"filter-b-%s" % run}, repositories)
 
+    def test_retention_uses_the_latest_terminal_event_and_a_strict_cutoff(self):
+        cutoff = "2026-01-31T00:00:00+00:00"
+        old = "2026-01-01T00:00:00+00:00"
+        tasks = {}
+        for state in (TaskState.SUCCESS, TaskState.FAILED, TaskState.CANCELLED):
+            for when in (old, cutoff, "2026-01-31T00:00:00.000001+00:00"):
+                task = _uid()
+                with patch("evoagent.adapters.stores.shared.tasks.utc_now", return_value=old):
+                    self.store.create(task, "org/repo", 1, {}, "tenant-a")
+                self.store.save_task_payload(task, "diff")
+                self.store.transition(task, TraceEvent(1, state, "finished", when))
+                tasks[task] = when
+
+        counts = self.store.purge_expired_task_data(cutoff)
+        self.assertEqual(3, counts["tasks"])
+        for task, when in tasks.items():
+            with self.subTest(task=task, when=when):
+                self.assertEqual(when == old, self.store.get_task_payload(task) is None)
+
+    def test_retention_starts_over_after_resume_but_not_on_metadata_edits(self):
+        resumed, edited = _uid(), _uid()
+        with patch("evoagent.adapters.stores.shared.tasks.utc_now", return_value=EXPIRED):
+            for task in (resumed, edited):
+                self.store.create(task, "org/repo", 1, {}, "tenant-a")
+                self.store.save_task_payload(task, "diff")
+                self.store.fail(task, "old", TraceEvent(1, TaskState.FAILED, "old", EXPIRED))
+        self.assertTrue(self.store.prepare_resume(resumed, "tenant-a", resume_id="again"))
+        self.store.fail(resumed, "recent", TraceEvent(
+            2, TaskState.FAILED, "recent", "2020-02-10T00:00:00+00:00",
+        ))
+        self.store.update_task_input(edited, {"extra": True})
+
+        counts = self.store.purge_expired_task_data("2020-02-01T00:00:00+00:00")
+        self.assertEqual(1, counts["tasks"])
+        self.assertEqual("diff", self.store.get_task_payload(resumed))
+        self.assertIsNone(self.store.get_task_payload(edited))
+
+    def test_retention_keeps_legacy_tasks_without_a_matching_end_event(self):
+        task = _uid()
+        self.store.create(task, "org/repo", 1, {}, "tenant-a")
+        self.store.save_task_payload(task, "diff")
+        with self.store._transaction(write=True) as conn:
+            conn.execute(self.store._sql(
+                "UPDATE tasks SET state=? WHERE id=?"
+            ), (TaskState.FAILED.value, task))
+        counts = self.store.purge_expired_task_data("2999-01-01T00:00:00+00:00")
+        self.assertEqual(0, counts["tasks"])
+        self.assertEqual("diff", self.store.get_task_payload(task))
+
+    def test_retention_advances_past_cleaned_tasks(self):
+        checkpoint, message = _uid(), _uid()
+        for task in (checkpoint, message):
+            self.store.create(task, "org/repo", 1, {}, "tenant-a")
+        self.store.save_checkpoint(checkpoint, "planning", {"ok": True})
+        self.store.record_agent_message(message, {
+            "sender": "lead", "recipient": "security", "kind": "assignment",
+            "content": {"objective": "review"},
+        })
+        for task in (checkpoint, message):
+            self.store.succeed(task, _report(), _trace(1, TaskState.SUCCESS))
+
+        batches = [
+            self.store.purge_expired_task_data("2999-01-01T00:00:00+00:00", limit=1)
+            for _ in range(3)
+        ]
+        self.assertEqual([1, 1, 0], [batch["tasks"] for batch in batches])
+        for table in ("checkpoints", "agent_messages"):
+            self.assertEqual(1, sum(batch[table] for batch in batches))
+        for task in (checkpoint, message):
+            row = self.store.get(task, "tenant-a")
+            self.assertEqual("SUCCESS", row["state"])
+            self.assertIsNotNone(row["report"])
+            self.assertEqual(1, len(row["trace"]))
+            self.assertEqual([], row["collaboration"])
+            self.assertEqual({}, self.store.load_checkpoints(task))
+
+    def test_retention_skips_empty_terminal_and_keeps_active_tasks(self):
+        empty = _uid()
+        self.store.create(empty, "org/repo", 1, {}, "tenant-a")
+        self.store.succeed(empty, _report(), _trace(1, TaskState.SUCCESS))
+        active = []
+        for state in (TaskState.EXECUTING, TaskState.PAUSED_BUDGET):
+            task = _uid()
+            active.append(task)
+            self.store.create(task, "org/repo", 1, {}, "tenant-a")
+            self.store.save_task_payload(task, "diff")
+            self.store.save_checkpoint(task, "planning", {"ok": True})
+            self.store.transition(task, _trace(1, state))
+
+        counts = self.store.purge_expired_task_data("2999-01-01T00:00:00+00:00")
+        self.assertEqual(0, counts["tasks"])
+        for task in active:
+            self.assertEqual("diff", self.store.get_task_payload(task))
+            self.assertIn("planning", self.store.load_checkpoints(task))
+
     def test_purge_expired_task_data_keeps_the_task_and_report(self):
         run = _uid()
         task_id = "retention-%s" % run

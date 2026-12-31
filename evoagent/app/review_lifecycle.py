@@ -222,9 +222,6 @@ class ReviewLifecycleService:
             raise ValueError(
                 "additional_tokens is required to resume a budget-paused review"
             )
-        diff = self.store.get_task_payload(task_id)
-        if diff is None:
-            raise ValueError("task payload is no longer available")
         tenant = task.get("tenant_id", "default")
         recover = self.queue.backend == "redis-streams"
         # Checkpoints belong to the task. Each explicit resume is a distinct
@@ -234,7 +231,7 @@ class ReviewLifecycleService:
         if not self.store.prepare_resume(
             task_id, tenant, expected_state=task["state"],
             previous_id=task_input.get("resume_id", ""), resume_id=resume_id,
-            additional_tokens=additional, recover_delivery=recover,
+            additional_tokens=additional, recover_delivery=recover, require_payload=True,
             quota_defaults=self.quota.defaults if self.quota is not None else None,
         ):
             raise ValueError("task state changed; resume was not applied")

@@ -90,6 +90,7 @@ class TaskStorePort(ReviewStore, Protocol):
         self, task_id: str, tenant_id: str, *, expected_state: Optional[str] = None,
         previous_id: str = "", resume_id: str = "", additional_tokens: int = 0,
         recover_delivery: bool = False, quota_defaults: Optional[Dict[str, Any]] = None,
+        require_payload: bool = False,
     ) -> bool:
         ...
 
