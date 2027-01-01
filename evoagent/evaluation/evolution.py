@@ -100,6 +100,8 @@ class RegressionEvaluator:
                 # rule_id remain wildcard-by-location for compatibility.
                 match_expected = [
                     {
+                        # Keep distinct labels distinguishable after identity projection.
+                        "label": item,
                         "path": item["path"],
                         "start_line": int(item.get("line", item.get("start_line"))),
                         "end_line": int(item.get("end_line", item.get("line", item.get("start_line")))),

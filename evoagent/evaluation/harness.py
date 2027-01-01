@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import time
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -126,34 +127,92 @@ def one_to_one_match(
     expected: List[dict], predicted: List[Finding], line_tolerance: int = 2,
     normalizer=canonical_identity,
 ) -> List[Match]:
-    """Maximum-cardinality bipartite matching with deterministic edge ordering."""
-    edges = _candidate_edges(expected, predicted, line_tolerance, normalizer)
-    prediction_owner: Dict[int, int] = {}
+    """Maximize pair count, then minimize total line distance.
 
-    def assign(expected_index: int, visited: set) -> bool:
-        for predicted_index, _distance in edges.get(expected_index, []):
-            if predicted_index in visited:
-                continue
-            visited.add(predicted_index)
-            previous = prediction_owner.get(predicted_index)
-            if previous is None or assign(previous, visited):
-                prediction_owner[predicted_index] = expected_index
-                return True
-        return False
+    Canonical traversal breaks ties independently of input order. Severity
+    agreement and risk are scoring outputs, never part of the edge cost.
+    """
+    if not expected or not predicted:
+        return []
 
-    # Constrained truths go first so flexible ranges do not consume their only edge.
-    order = sorted(range(len(expected)), key=lambda index: (len(edges[index]), index))
-    for expected_index in order:
-        assign(expected_index, set())
-
-    matches = []
-    for predicted_index, expected_index in prediction_owner.items():
-        distance = next(
-            distance for index, distance in edges[expected_index]
-            if index == predicted_index
+    def truth_key(i):
+        item = expected[i]
+        return (
+            _normalized_path(str(item["path"])), int(item["start_line"]),
+            int(item["end_line"]), _canonical_json(item),
         )
-        matches.append(Match(expected_index, predicted_index, distance))
-    return sorted(matches, key=lambda item: (item.expected_index, item.predicted_index))
+
+    def prediction_key(j):
+        item = predicted[j]
+        return _normalized_path(item.path), item.line, _canonical_json(item.to_dict())
+
+    left = sorted(range(len(expected)), key=truth_key)
+    right = sorted(range(len(predicted)), key=prediction_key)
+    edges = _candidate_edges(
+        [expected[i] for i in left], [predicted[j] for j in right],
+        line_tolerance, normalizer,
+    )
+    pairs = _minimum_distance_matching(edges)
+    matches = [
+        Match(left[m.expected_index], right[m.predicted_index], m.location_distance)
+        for m in pairs
+    ]
+    return sorted(matches, key=lambda item: item.expected_index)
+
+
+def _minimum_distance_matching(
+    edges: Dict[int, List[Tuple[int, int]]],
+) -> Iterable[Match]:
+    assigned: Dict[int, Match] = {}
+    owner: Dict[int, int] = {}
+
+    # Zero-cost pairs are an optimal starting flow of their size. They can
+    # still be rerouted, even when choosing one now blocks another truth.
+    for i, options in edges.items():
+        for j, distance in options:
+            if distance:
+                break
+            if j not in owner:
+                assigned[i] = Match(i, j, 0)
+                owner[j] = i
+                break
+
+    # Each shortest augmenting path adds one pair at minimum extra cost.
+    # Traversing a matched edge backwards refunds its distance, so an
+    # earlier assignment can move when that improves the overall solution.
+    while True:
+        cost = {i: 0 for i in edges if edges[i] and i not in assigned}
+        queue = deque(cost)
+        best: Dict[int, int] = {}
+        via: Dict[int, Match] = {}
+        while queue:
+            i = queue.popleft()
+            for j, distance in edges[i]:
+                if owner.get(j) == i:
+                    continue
+                candidate = cost[i] + distance
+                if j in best and candidate >= best[j]:
+                    continue
+                best[j] = candidate
+                via[j] = Match(i, j, distance)
+                if j in owner:
+                    previous = owner[j]
+                    cost[previous] = candidate - assigned[previous].location_distance
+                    queue.append(previous)
+
+        end = min(
+            (j for j in best if j not in owner),
+            key=lambda j: (best[j], j), default=None,
+        )
+        if end is None:
+            return assigned.values()
+        while end is not None:
+            match = via[end]
+            i = match.expected_index
+            old = assigned.get(i)
+            assigned[i] = match
+            owner[end] = i
+            end = old.predicted_index if old else None
 
 
 class FixtureRepairer:
