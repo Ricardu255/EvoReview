@@ -127,6 +127,105 @@ class EndToEndEvaluationTests(unittest.TestCase):
         )]
         self.assertEqual([], one_to_one_match(expected, predicted))
 
+    def test_closest_label_wins_regardless_of_input_order(self):
+        class FixedReviewer(Reviewer):
+            name = "fixed"
+
+            def review(self, diff, parsed):
+                return [Finding(
+                    "SEC-EVAL", Severity.HIGH, "x", "x", "a.py", 12, "x", "fix", "test",
+                )]
+
+        labels = [
+            {"path": "a.py", "start_line": start, "end_line": start + 1,
+             "cwe": "CWE-95", "severity": level}
+            for start, level in ((10, "low"), (12, "high"))
+        ]
+        for order in (labels, labels[::-1]):
+            case = {
+                "id": "adjacent", "repository": "org/repo", "pull_request": 1,
+                "split": "validation", "expected_findings": order,
+                "diff": "--- a/a.py\n+++ b/a.py\n@@ -9,0 +10,4 @@\n+a\n+b\n+c\n+d\n",
+            }
+            report = EndToEndEvaluationHarness().run(FixedReviewer(), [case])
+            result = report["case_results"][0]
+            self.assertEqual((1, 0, 1), (result["tp"], result["fp"], result["fn"]))
+            self.assertEqual(1.0, report["metrics"]["high_risk_recall"])
+            self.assertEqual(1.0, report["metrics"]["severity_accuracy"])
+            for key in ("matches", "matches_normalized"):
+                match = result[key][0]
+                self.assertEqual(12, order[match["expected_index"]]["start_line"])
+
+    def test_maximize_matches_then_minimize_total_distance(self):
+        def pairs(truth_lines, prediction_lines):
+            labels = [
+                {"path": "a.py", "start_line": line, "end_line": line, "cwe": "CWE-95"}
+                for line in truth_lines
+            ]
+            guesses = [
+                Finding("SEC-EVAL", Severity.LOW, "x", "x", "a.py", line, "x", "fix", "test")
+                for line in prediction_lines
+            ]
+            matches = one_to_one_match(labels, guesses)
+            return sorted(
+                (truth_lines[m.expected_index], prediction_lines[m.predicted_index],
+                 m.location_distance)
+                for m in matches
+            )
+
+        for truths, predictions, expected in (
+            # Giving the exact match to line 11 would strand line 13.
+            ([11, 13], [9, 11], [(11, 9, 2), (13, 11, 2)]),
+            # Both full matchings are eligible. Their distances sum to 1 and 3.
+            ([10, 11], [10, 12], [(10, 10, 0), (11, 12, 1)]),
+            ([9, 11], [10], [(9, 10, 1)]),
+            ([10], [9, 11], [(10, 9, 1)]),
+        ):
+            for left in (truths, truths[::-1]):
+                for right in (predictions, predictions[::-1]):
+                    with self.subTest(labels=left, predictions=right):
+                        self.assertEqual(expected, pairs(left, right))
+
+    def test_tied_predictions_do_not_optimize_severity_agreement(self):
+        predictions = [
+            Finding("SEC-EVAL", level, "x", "x", "a.py", 9, "x", "fix", "test")
+            for level in (Severity.HIGH, Severity.LOW)
+        ]
+        selections = set()
+        for severity in ("low", "high"):
+            label = {"path": "a.py", "start_line": 9, "end_line": 9,
+                     "severity": severity, "cwe": "CWE-95"}
+            for order in (predictions, predictions[::-1]):
+                match, = one_to_one_match([label], order)
+                selections.add(order[match.predicted_index].severity)
+        self.assertEqual(1, len(selections))
+
+    def test_prompt_replay_keeps_tied_labels_stable(self):
+        class FixedReviewer:
+            name = "fixed"
+
+            def review(self, diff, parsed):
+                return [Finding(
+                    "SEC-EVAL", Severity.LOW, "x", "x", "a.py", 1, "x", "fix", "test",
+                )]
+
+        labels = [
+            {"path": "a.py", "line": 1, "rule_id": rule, "cwe": "CWE-95",
+             "min_severity": level}
+            for rule, level in (("MODEL-LABEL", "low"), ("SEC-EVAL", "high"))
+        ]
+        evaluator = RegressionEvaluator(lambda _: FixedReviewer())
+        scores = []
+        for order in (labels, labels[::-1]):
+            case = {
+                "name": "same-location", "expected": order,
+                "diff": "--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-old\n+new\n",
+            }
+            report = evaluator.run("prompt", [case])
+            self.assertEqual([], report["errors"])
+            scores.append(report["severity_accuracy"])
+        self.assertEqual(scores[0], scores[1])
+
     def test_prompt_replay_accepts_model_label_when_cwe_is_canonical(self):
         case = {
             "name": "canonical-cwe",
