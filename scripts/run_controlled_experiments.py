@@ -36,14 +36,15 @@ def render_summary(report):
         "- 总样本：100",
         "- Train / Validation / Holdout：60 / 20 / 20（按仓库隔离）", "",
         "## 实验一：规则基线", "",
-        "| Precision | Recall | F1 | 高风险召回 | Clean accuracy | Safe fix | E2E fix |",
-        "|---:|---:|---:|---:|---:|---:|---:|",
+        "样本修复只做静态检查。未执行仓库行为测试，不能据此认定修复已通过验证。", "",
+        "| Precision | Recall | F1 | 高风险召回 | Clean accuracy | 静态修复通过率 |",
+        "|---:|---:|---:|---:|---:|---:|",
     ]
     first = report["experiment_one"]["metrics"]
-    lines.append("| %s | %s | %s | %s | %s | %s | %s |" % tuple(
+    lines.append("| %s | %s | %s | %s | %s | %s |" % tuple(
         pct(first[name]) for name in (
             "precision", "recall", "f1", "high_risk_recall", "clean_accuracy",
-            "safe_fix_rate", "e2e_security_fix_rate",
+            "static_repair_rate",
         )
     ))
     lines.extend([

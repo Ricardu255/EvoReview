@@ -216,44 +216,49 @@ def _minimum_distance_matching(
 
 
 class FixtureRepairer:
-    """Conservative deterministic repairer used by the controlled benchmark.
-
-    Production repositories should replace this with a worktree-based repair runner.
-    The same evaluator and gates can consume either implementation.
-    """
+    """Collect static evidence for controlled fixtures without executing repository code."""
 
     def repair(self, case: dict, finding: Finding) -> Dict[str, Any]:
         validation = dict(case.get("repair_validation") or {})
         path = finding.path
         content = str((case.get("after_files") or {}).get(path, ""))
         checks = []
+        result = {
+            "passed": False, "behavioral_tests_run": False,
+            "static_checks_passed": False, "checks": checks, "content": content,
+        }
         risk_pattern = str(validation.get("risk_pattern", ""))
         reproducible = bool(risk_pattern and re.search(risk_pattern, content, re.MULTILINE))
         checks.append({"name": "risk-reproduction", "passed": reproducible})
         if not validation.get("auto_fixable", False):
             checks.append({"name": "patch-generated", "passed": False})
-            return {"passed": False, "checks": checks, "content": content}
+            return result
 
         repaired = self._transform(content, finding)
         patch_applied = repaired != content
         checks.append({"name": "patch-generated", "passed": patch_applied})
         compile_result = RepairVerifier().verify_contents({path: repaired})
-        compile_passed = bool(compile_result["passed"])
+        compile_passed = compile_result["passed"] if compile_result["checks"] else None
         checks.append({"name": "compile", "passed": compile_passed})
         risk_removed = bool(risk_pattern) and not re.search(
             risk_pattern, repaired, re.MULTILINE
         )
         checks.append({"name": "risk-removed", "passed": risk_removed})
-        required = list(validation.get("required_after_patterns") or [])
-        regression_passed = all(
-            re.search(pattern, repaired, re.MULTILINE) for pattern in required
-        )
-        checks.append({"name": "regression-tests", "passed": regression_passed})
-        return {
-            "passed": all(item["passed"] for item in checks),
-            "checks": checks,
-            "content": repaired,
-        }
+        required = validation.get("required_after_patterns")
+        patterns_passed = None
+        if isinstance(required, list) and required and all(
+            isinstance(pattern, str) and pattern.strip() for pattern in required
+        ):
+            patterns_passed = all(
+                re.search(pattern, repaired, re.MULTILINE) for pattern in required
+            )
+        checks.append({
+            "name": "post-fix-patterns", "kind": "static-pattern",
+            "passed": patterns_passed, "skipped": patterns_passed is None,
+        })
+        result["content"] = repaired
+        result["static_checks_passed"] = all(item["passed"] is True for item in checks)
+        return result
 
     @staticmethod
     def _transform(content: str, finding: Finding) -> str:
@@ -295,6 +300,25 @@ class FixtureRepairer:
         if re.search(r"(?m)^\s*(import %s|from %s import)" % (module, module), content):
             return content
         return "import %s\n" % module + content
+
+
+def _repair_evidence(repair: dict, expected_index: int) -> dict:
+    """Require the repository runner's check, even when the overall result is green."""
+    checks = repair["checks"]
+    tests = [check for check in checks if check["name"] == "repository-tests"]
+    ran = bool(
+        tests and not repair.get("skipped")
+        and repair.get("behavioral_tests_run", True) is True
+        and all(test.get("executed") is True and not test.get("skipped") for test in tests)
+    )
+    return {
+        "expected_index": expected_index, "checks": checks,
+        "static_checks_passed": repair.get("static_checks_passed"),
+        "behavioral_tests_run": ran,
+        "passed": ran and repair["passed"] is True and all(
+            check.get("passed") is True and not check.get("skipped") for check in checks
+        ),
+    }
 
 
 class EndToEndEvaluationHarness:
@@ -364,6 +388,9 @@ class EndToEndEvaluationHarness:
             "clean_hit": False,
             "execution_success": False,
             "repair_attempted": 0,
+            "static_repair_attempted": 0,
+            "static_repair_passed": 0,
+            "behavioral_tests_run": 0,
             "repair_passed": 0,
             "e2e_success": False,
             "matches": [],
@@ -430,13 +457,15 @@ class EndToEndEvaluationHarness:
                 })
                 if self.repairer is not None:
                     result["repair_attempted"] += 1
-                    repair = self.repairer.repair(case, finding)
+                    repair = _repair_evidence(
+                        self.repairer.repair(case, finding), match.expected_index,
+                    )
+                    result["repair"].append(repair)
+                    if repair["static_checks_passed"] is not None:
+                        result["static_repair_attempted"] += 1
+                        result["static_repair_passed"] += int(repair["static_checks_passed"] is True)
+                    result["behavioral_tests_run"] += int(repair["behavioral_tests_run"])
                     result["repair_passed"] += int(repair["passed"])
-                    result["repair"].append({
-                        "expected_index": match.expected_index,
-                        "passed": repair["passed"],
-                        "checks": repair["checks"],
-                    })
             result["e2e_success"] = bool(
                 expected
                 and len(matched_expected) == len(expected)
@@ -453,7 +482,8 @@ class EndToEndEvaluationHarness:
             "cases": 0, "risk_cases": 0, "clean_cases": 0, "tp": 0, "fp": 0,
             "fn": 0, "severity_hits": 0, "high_total": 0, "high_hits": 0,
             "clean_hits": 0, "execution_successes": 0, "repair_attempted": 0,
-            "repair_passed": 0, "e2e_successes": 0,
+            "static_repair_attempted": 0, "static_repair_passed": 0,
+            "behavioral_tests_run": 0, "repair_passed": 0, "e2e_successes": 0,
             "tp_normalized": 0, "fp_normalized": 0, "fn_normalized": 0,
             "clean_hits_normalized": 0,
         }
@@ -469,7 +499,10 @@ class EndToEndEvaluationHarness:
         ):
             totals[field] += int(result[field])
         totals["clean_hits"] += int(result["clean_hit"])
-        for field in ("tp_normalized", "fp_normalized", "fn_normalized"):
+        for field in (
+            "tp_normalized", "fp_normalized", "fn_normalized",
+            "static_repair_attempted", "static_repair_passed", "behavioral_tests_run",
+        ):
             totals[field] += int(result.get(field, 0))
         totals["clean_hits_normalized"] += int(
             result.get("clean_hit_normalized", False)
@@ -515,6 +548,9 @@ class EndToEndEvaluationHarness:
             ),
             "execution_success_rate": ratio(
                 totals["execution_successes"], totals["cases"], 0.0
+            ),
+            "static_repair_rate": ratio(
+                totals["static_repair_passed"], totals["static_repair_attempted"], 0.0
             ),
             "safe_fix_rate": ratio(
                 totals["repair_passed"], totals["repair_attempted"], 0.0
@@ -567,6 +603,14 @@ def comparison_summary(
                 >= minimum_execution_success
             ),
             "minimum": minimum_execution_success,
+        },
+        # Older reports counted pattern checks as successes. Require independent
+        # execution evidence even when callers set both rate thresholds to zero.
+        "behavioral_repair_evidence": {
+            "passed": (
+                0 < candidate["metrics"].get("repair_passed", 0)
+                <= candidate["metrics"].get("behavioral_tests_run", 0)
+            ),
         },
         "safe_fix_rate": {
             "passed": candidate["metrics"]["safe_fix_rate"] >= minimum_safe_fix_rate,

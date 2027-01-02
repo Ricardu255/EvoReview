@@ -74,7 +74,7 @@ class RepairVerifier:
             return {
                 "passed": False,
                 "checks": [{
-                    "name": "repository-tests", "passed": False,
+                    "name": "repository-tests", "executed": False, "passed": False,
                     "detail": str(exc),
                 }],
             }
@@ -94,7 +94,10 @@ class RepairVerifier:
                 detail = "verification exceeded %d seconds" % self.timeout_seconds
         return {
             "passed": passed,
-            "checks": [{"name": "repository-tests", "passed": passed, "detail": detail}],
+            "checks": [{
+                "name": "repository-tests", "executed": True,
+                "passed": passed, "detail": detail,
+            }],
             "duration_seconds": round(time.monotonic() - started, 4),
         }
 

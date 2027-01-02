@@ -34,7 +34,8 @@ def load_controlled_pr_cases(path: Optional[str] = None) -> List[dict]:
 ACCURACY_METRICS = (
     "precision", "recall", "f1", "high_risk_recall", "severity_accuracy",
     "clean_accuracy", "exact_line_accuracy", "evidence_accuracy",
-    "invalid_comments_per_pr", "safe_fix_rate", "e2e_security_fix_rate",
+    "invalid_comments_per_pr", "static_repair_rate", "behavioral_tests_run",
+    "safe_fix_rate", "e2e_security_fix_rate",
     "execution_success_rate", "failure_rate", "average_llm_calls_per_pr",
     "average_total_tokens_per_pr", "average_latency_ms_per_pr",
     "average_cost_usd_per_pr",
