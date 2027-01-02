@@ -126,6 +126,14 @@ Only set `confirmed_clean` after human review. The GitHub importer rejects pendi
 
 Offline fixtures and generated controlled or mutation corpora keep their predefined clean examples. The separate prompt evolution proof stores empty labels as clean and rejects pending and no-comment rows before writing its database.
 
+### Reading replay metrics
+
+An executed review that returns no predictions can still miss a labeled risk. It has zero recall and F1, with undefined precision. F1 uses `2TP / (2TP + FP + FN)`. Missing denominators are `null` in JSON and `N/A` in text. A clean PR without predictions contributes to clean accuracy. It provides no evidence of detection.
+
+Failed executions remain in the case count and execution rate. Only successfully evaluated, labeled rows contribute to detection quality. Check `execution_failures` alongside the metrics. Any execution failure blocks production claims and promotion. The end-to-end repair rate still covers all risk PRs, and the safe-fix denominator still includes every attempted repair.
+
+Paired quality comparisons use the same successful cases on both sides and count only defined bootstrap draws. A required F1 or repair gate needs measurements. Optional comparisons without baseline support are marked as skipped. Losing a previously measured protected rate blocks promotion.
+
 ## Model Configuration
 
 Official DeepSeek API (billed per token):

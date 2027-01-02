@@ -7,7 +7,8 @@ import uuid
 from typing import Any, Callable, Dict, Optional
 
 from ..domain.diff_parser import parse_unified_diff
-from .evolution import RegressionEvaluator
+from .evolution import EvolutionEngine, RegressionEvaluator, replay_protection
+from .scoring import meets
 from ..agent.reviewers import Reviewer
 from .skills import AgentSkill, SKILL_NAME
 from ..time_utils import utc_now
@@ -249,15 +250,7 @@ class SkillEvolutionEngine:
         return {key: value for key, value in metrics.items() if key not in {"case_results", "errors"}}
 
     def metrics_non_regressing(self, candidate: dict, baseline: dict) -> bool:
-        protected = ["score", "precision", "recall", "high_severity_recall", "success_rate"]
-        if baseline.get("positive_cases", 0):
-            protected.append("severity_accuracy")
-        if baseline.get("clean_cases", 0):
-            protected.append("clean_accuracy")
-        return all(
-            float(candidate.get(key, 0)) + self.max_metric_regression
-            >= float(baseline.get(key, 0)) for key in protected
-        )
+        return replay_protection(candidate, baseline, self.max_metric_regression)["passed"]
 
     def _non_regressing(self, candidate: dict, baseline: dict) -> bool:
         return self.metrics_non_regressing(candidate, baseline)
@@ -330,9 +323,14 @@ class SkillEvolutionEngine:
                 baseline_metrics["errors"] or candidate_metrics["errors"]
                 or baseline_holdout["errors"] or candidate_holdout["errors"]
             )
-            improved = candidate_metrics["score"] >= baseline_metrics["score"] + self.min_improvement
-            validation_safe = self._non_regressing(candidate_metrics, baseline_metrics)
-            holdout_safe = self._non_regressing(candidate_holdout, baseline_holdout)
+            improved = meets(candidate_metrics["score"], baseline_metrics["score"], self.min_improvement)
+            checks = replay_protection(candidate_metrics, baseline_metrics, self.max_metric_regression)
+            hidden = replay_protection(candidate_holdout, baseline_holdout, self.max_metric_regression)
+            validation_safe = checks["passed"]
+            holdout_safe = hidden["passed"] or (not holdout and self.min_holdout_cases == 0)
+            gates["skipped_metrics"] = {
+                "validation": checks["skipped_metrics"], "holdout": hidden["skipped_metrics"],
+            }
             gates.update({
                 "evaluation_success": no_errors, "validation_improvement": improved,
                 "validation_non_regression": validation_safe,
@@ -354,7 +352,7 @@ class SkillEvolutionEngine:
                     failures.append("a protected holdout metric regressed")
                 reason = "; ".join(failures)
         version = self.store.save_skill_artifact(
-            skill_name, artifact, candidate_metrics.get("score", 0.0),
+            skill_name, artifact, candidate_metrics["score"] or 0.0,
             decision == "activated", tenant_id,
         )
         candidate_change = self._skill_diff(baseline_artifact, artifact)
@@ -362,8 +360,8 @@ class SkillEvolutionEngine:
             "id": str(uuid.uuid4()), "tenant_id": tenant_id, "skill_name": skill_name,
             "candidate_version": version["version"],
             "baseline_version": active.get("version") if active else None,
-            "decision": decision, "candidate_score": candidate_metrics.get("score", 0.0),
-            "baseline_score": baseline_metrics.get("score", 0.0), "created_at": utc_now(),
+            "decision": decision, "candidate_score": candidate_metrics["score"] or 0.0,
+            "baseline_score": baseline_metrics["score"] or 0.0, "created_at": utc_now(),
             "metrics": {
                 "candidate": candidate_metrics, "baseline": baseline_metrics,
                 "candidate_holdout": self._redact_holdout(candidate_holdout),
@@ -501,15 +499,7 @@ class SkillEvolutionEngine:
 
     @staticmethod
     def _empty_metrics(cases: int) -> Dict[str, Any]:
-        return {
-            "schema_version": 2, "reviewer": "", "score": 0.0,
-            "precision": 0.0, "recall": 0.0, "f1": 0.0,
-            "severity_accuracy": 0.0, "high_severity_recall": 0.0,
-            "clean_accuracy": 0.0, "cases": cases, "positive_cases": 0,
-            "clean_cases": 0, "expected_findings": 0, "predicted_findings": 0,
-            "successful_cases": 0, "success_rate": 0.0, "errors": [],
-            "case_results": [],
-        }
+        return EvolutionEngine._empty_metrics(cases)
 
     @staticmethod
     def _public_version(value: dict) -> dict:

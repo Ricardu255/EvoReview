@@ -84,7 +84,7 @@ class EndToEndEvaluationTests(unittest.TestCase):
         report = EndToEndEvaluationHarness().run(AliasReviewer(), [case])
         self.assertEqual(0.0, report["metrics"]["f1"])
         self.assertEqual(1.0, report["metrics"]["f1_normalized"])
-        self.assertEqual(1.0, report["metrics"]["clean_accuracy_normalized"])
+        self.assertIsNone(report["metrics"]["clean_accuracy_normalized"])
 
     def test_one_to_one_matching_counts_duplicate_prediction_once(self):
         expected = [{

@@ -33,6 +33,10 @@ def build_reviewer(arm, client, token_budget, time_budget):
     raise ValueError("unsupported arm: %s" % arm)
 
 
+def _progress_metric(value):
+    return "N/A" if value is None else "%.4f" % value
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Run a real-model replay with per-case progress.",
@@ -95,14 +99,14 @@ def main() -> None:
         cumulative = harness._metrics(totals)
         print(
             "PROGRESS %d/%d id=%s exec=%s tp=%d fp=%d fn=%d "
-            "calls=%d tokens=%d latency_ms=%d cum_p=%.4f cum_r=%.4f cum_f1=%.4f"
+            "calls=%d tokens=%d latency_ms=%d cum_p=%s cum_r=%s cum_f1=%s"
             " error=%s"
             % (
                 index, len(cases), case["id"], result.get("execution_success"),
                 result.get("tp", 0), result.get("fp", 0), result.get("fn", 0),
                 result.get("llm_calls", 0), result.get("total_tokens", 0),
-                result.get("latency_ms", 0), cumulative["precision"],
-                cumulative["recall"], cumulative["f1"],
+                result.get("latency_ms", 0), _progress_metric(cumulative["precision"]),
+                _progress_metric(cumulative["recall"]), _progress_metric(cumulative["f1"]),
                 str(result.get("error") or "")[:300],
             ),
             flush=True,
@@ -133,10 +137,11 @@ def main() -> None:
         handle.write("\n")
     print("SUMMARY %s" % json.dumps({
         key: metrics.get(key) for key in (
+            "execution_failures", "failure_rate", "execution_success_rate",
             "precision", "recall", "f1", "high_risk_recall", "clean_accuracy",
             "precision_normalized", "recall_normalized", "f1_normalized",
             "clean_accuracy_normalized",
-            "exact_line_accuracy", "evidence_accuracy", "failure_rate",
+            "exact_line_accuracy", "evidence_accuracy",
             "average_llm_calls_per_pr", "average_total_tokens_per_pr",
             "average_latency_ms_per_pr",
         )

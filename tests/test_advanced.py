@@ -146,7 +146,7 @@ class AdvancedFeatureTests(unittest.TestCase):
             store.get_active_skill_version("llm-review")["version"],
         )
 
-    def test_evaluation_errors_are_counted_as_misses_and_reduce_score(self):
+    def test_evaluation_errors_are_reported_without_quality_credit(self):
         positive = {
             "id": 1,
             "name": "positive",
@@ -169,9 +169,11 @@ class AdvancedFeatureTests(unittest.TestCase):
         metrics = RegressionEvaluator(lambda _prompt: BrokenReviewer()).run(
             "prompt", [positive, clean]
         )
-        self.assertEqual(0.0, metrics["score"])
-        self.assertEqual(0.0, metrics["recall"])
-        self.assertEqual(0.0, metrics["clean_accuracy"])
+        self.assertIsNone(metrics["score"])
+        self.assertIsNone(metrics["recall"])
+        self.assertIsNone(metrics["clean_accuracy"])
+        self.assertEqual(2, metrics["execution_failures"])
+        self.assertEqual([0, 0], [row["fn"] for row in metrics["case_results"]])
         self.assertEqual(0.0, metrics["success_rate"])
         self.assertEqual(2, len(metrics["errors"]))
 
