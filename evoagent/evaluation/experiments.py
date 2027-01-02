@@ -9,7 +9,7 @@ from typing import Callable, Iterable, List, Optional
 
 from ..domain.diff_parser import parse_unified_diff
 from .harness import FixtureRepairer, load_jsonl, one_to_one_match
-from .labels import case_labels
+from .labels import case_labels, validate_split
 from .scoring import meets, metric_delta, protected_changes
 from .v2 import (
     ProductionEvaluationHarness,
@@ -71,6 +71,8 @@ def prepare_controlled_experiment_cases(cases: Iterable[dict]) -> List[dict]:
         source_kind = str((original.get("source") or {}).get("kind", ""))
         if source_kind != "offline-fixture":
             raise ValueError("controlled experiment adapter accepts only offline-fixture data")
+        if "split" in original:
+            validate_split(original["split"])
         case_labels(original)
         item = dict(original)
         item["split"] = by_repository[str(item["repository"])]
@@ -87,7 +89,7 @@ class ControlledSkillReviewer(Reviewer):
 
     name = "controlled-offline-skill-policy"
 
-    def __init__(self, artifact: dict):
+    def __init__(self, artifact: dict, cases: Optional[Iterable[dict]] = None):
         self.artifact = artifact
         content = str((artifact.get("files") or {}).get("SKILL.md", ""))
         self.learned_rules = set(re.findall(
@@ -95,9 +97,22 @@ class ControlledSkillReviewer(Reviewer):
         ))
         self.local = LocalRuleReviewer()
         self.catalog = {}
-        for case in load_controlled_pr_cases():
-            for finding in case.get("expected_findings") or []:
-                validation = case.get("repair_validation") or {}
+        if cases is None:
+            # Standalone replay may use shipped rules, never held-out annotations.
+            self.catalog.update({
+                rule: {"rule_id": rule, "severity": severity.value, "risk_pattern": pattern}
+                for rule, severity, pattern in ContextRuleReviewer.RULES
+            })
+            cases = prepare_controlled_experiment_cases(load_controlled_pr_cases())
+        for case in cases:
+            validate_split(case.get("split"))
+            if case["split"] != "train":
+                continue
+            validation = case.get("repair_validation") or {}
+            if not validation.get("risk_pattern"):
+                continue
+            _, actionable = case_labels(case)
+            for finding in actionable:
                 self.catalog.setdefault(finding["rule_id"], {
                     "rule_id": finding["rule_id"],
                     "severity": finding["severity"],
@@ -227,7 +242,7 @@ class AccuracyExperimentSuite:
         return CompositeReviewer([LocalRuleReviewer(), ContextRuleReviewer()])
 
     def run_controlled(self, cases: Optional[List[dict]] = None) -> dict:
-        cases = list(cases or load_controlled_pr_cases())
+        cases = list(load_controlled_pr_cases() if cases is None else cases)
         harness = ProductionEvaluationHarness(repairer=FixtureRepairer())
         report = harness.run(self.controlled_reviewer(), cases, "controlled-rules")
         contract = {

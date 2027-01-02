@@ -32,12 +32,13 @@ def render_summary(report):
         return "N/A" if value is None else fmt % value
 
     lines = [
-        "# EvoReview 100 条受控集实验结果", "",
+        "# EvoReview 受控集实验结果", "",
         "> 执行模式：`controlled-offline-no-llm`。本报告没有调用大模型，",
         "> 只验证确定性规则、Agent 编排计数和 Skill 选择门禁。", "",
         "## 数据", "",
-        "- 总样本：100",
-        "- Train / Validation / Holdout：60 / 20 / 20（按仓库隔离）", "",
+        "- 总样本数为 %s" % report["dataset"]["cases"],
+        "- Train / Validation / Holdout 按仓库隔离，样本数为 "
+        "%(train)d / %(validation)d / %(holdout)d" % report["dataset"]["split_counts"], "",
         "## 实验一：规则基线", "",
         "样本修复只做静态检查。未执行仓库行为测试，不能据此认定修复已通过验证。", "",
         "| Precision | Recall | F1 | 高风险召回 | Clean accuracy | 静态修复通过率 |",
@@ -123,9 +124,9 @@ def main() -> None:
     original = load_jsonl(args.dataset)
     cases = prepare_controlled_experiment_cases(original)
 
-    experiment_one = AccuracyExperimentSuite().run_controlled(original)
+    experiment_one = AccuracyExperimentSuite().run_controlled(cases)
     skill_suite = SkillEvolutionExperimentSuite(
-        ControlledSkillReviewer,
+        lambda artifact: ControlledSkillReviewer(artifact, cases),
         minimum_real_cases=100,
         min_validation_f1_improvement=.01,
         max_rounds=3,

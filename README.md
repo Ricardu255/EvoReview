@@ -124,7 +124,7 @@ Run `python scripts/run_real_pr_benchmark.py cases.jsonl` to check a dataset bef
 
 Only set `confirmed_clean` after human review. The GitHub importer rejects pending rows. Production detection requires complete labels and at least one risk case in each of validation and holdout. Training can contain only negatives. The default minimum of 300 PRs, real provenance and repository isolation still apply.
 
-Offline fixtures and generated controlled or mutation corpora keep their predefined clean examples. The separate prompt evolution proof stores empty labels as clean and rejects pending and no-comment rows before writing its database.
+Offline fixtures and generated controlled or mutation corpora keep their predefined clean examples. The prompt evolution proof rejects pending rows before writing its database. It preserves `should_comment` and uses only actionable labels for missed-issue feedback. Prompt and Skill replay report clean and no-comment accuracy separately. Their combined fraction of silent reviews contributes the negative component of the score. Deferred reports retain sample counts even when the reviewer did not run.
 
 ### Reading replay metrics
 

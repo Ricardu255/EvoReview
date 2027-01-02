@@ -11,6 +11,7 @@ from .harness import one_to_one_match
 from .scoring import detection, meets, protected_changes, ratio
 from ..domain.finding_identity import canonical_identity, is_valid_cwe
 from ..time_utils import utc_now
+from .labels import SPLITS, replay_inventory, replay_labels
 
 
 DEFAULT_PROMPT = (
@@ -69,19 +70,20 @@ class RegressionEvaluator:
         self.line_tolerance = max(0, int(line_tolerance))
 
     def run(self, prompt: str, cases: List[dict]) -> Dict[str, Any]:
+        labels = [replay_labels(case) for case in cases]
         reviewer = self.reviewer_factory(prompt)
         reviewer_name = str(reviewer.name)
         true_positive = false_positive = false_negative = 0
         severity_hits = matched = clean_hits = clean_total = 0
         high_severity_hits = high_severity_total = 0
         expected_total = predicted_total = scored_clean = scored_positive = 0
+        no_comment_hits = scored_no_comment = 0
         errors = []
         case_results = []
 
-        for case in cases:
-            expected_items = list(case.get("expected", []))
+        for case, (group, expected_items) in zip(cases, labels):
             expected_total += len(expected_items)
-            clean_total += int(not expected_items)
+            clean_total += int(group == "clean")
             try:
                 parsed = parse_unified_diff(case["diff"])
                 findings = reviewer.review(case["diff"], parsed)
@@ -136,7 +138,8 @@ class RegressionEvaluator:
                     for item in expected_items
                 )
                 predicted_total += len(predicted)
-                scored_clean += int(not expected_items)
+                scored_clean += int(group == "clean")
+                scored_no_comment += int(group == "no_comment")
                 scored_positive += int(bool(expected_items))
                 true_positive += tp
                 false_positive += fp
@@ -145,8 +148,10 @@ class RegressionEvaluator:
                 severity_hits += severity_ok
                 high_severity_total += case_high_total
                 high_severity_hits += high_hits
-                if not expected_items:
+                if group == "clean":
                     clean_hits += int(not predicted)
+                elif group == "no_comment":
+                    no_comment_hits += int(not predicted)
                 case_results.append({
                     "id": case.get("id"), "name": case["name"], "tp": tp, "fp": fp, "fn": fn,
                     "findings": len(predicted), "severity_hits": severity_ok, "error": None,
@@ -169,8 +174,9 @@ class RegressionEvaluator:
             components.append((quality["f1"], 0.65))
             if severity_accuracy is not None:
                 components.append((severity_accuracy, 0.15))
-        if scored_clean:
-            components.append((clean_accuracy, 0.20))
+        if scored_clean + scored_no_comment:
+            negative_accuracy = ratio(clean_hits + no_comment_hits, scored_clean + scored_no_comment)
+            components.append((negative_accuracy, 0.20))
         score = (
             sum(value * weight for value, weight in components)
             / sum(weight for _, weight in components)
@@ -185,10 +191,13 @@ class RegressionEvaluator:
             "high_severity_recall": ratio(high_severity_hits, high_severity_total),
             "clean_accuracy": clean_accuracy,
             "scored_clean_cases": scored_clean,
+            "no_comment_accuracy": ratio(no_comment_hits, scored_no_comment),
+            "scored_no_comment_cases": scored_no_comment,
             "scored_risk_cases": scored_positive,
             "execution_failures": len(errors),
             "cases": len(cases),
-            "positive_cases": sum(bool(case.get("expected")) for case in cases),
+            "positive_cases": sum(group == "risk" for group, _ in labels),
+            "no_comment_cases": sum(group == "no_comment" for group, _ in labels),
             "clean_cases": clean_total,
             "expected_findings": expected_total,
             "predicted_findings": predicted_total,
@@ -206,6 +215,8 @@ def replay_protection(candidate: dict, baseline: dict, tolerance: float) -> dict
         protected.append("severity_accuracy")
     if baseline.get("clean_cases", 0):
         protected.append("clean_accuracy")
+    if baseline.get("no_comment_cases", 0):
+        protected.append("no_comment_accuracy")
     changes = protected_changes(baseline, candidate, protected, tolerance)
     complete = all(
         m.get("success_rate") == 1 and not m.get("execution_failures")
@@ -260,7 +271,7 @@ class EvolutionEngine:
     def validate_case(name: str, diff: str, expected: list, split: str = "validation") -> None:
         if not name or len(name) > 120:
             raise ValueError("evaluation case name is required and must be at most 120 characters")
-        if split not in {"train", "validation", "holdout"}:
+        if split not in SPLITS:
             raise ValueError("evaluation split must be train, validation or holdout")
         if len(diff.encode("utf-8")) > 1024 * 1024:
             raise ValueError("evaluation case diff must be at most 1 MiB")
@@ -272,6 +283,7 @@ class EvolutionEngine:
             raise ValueError("expected_findings must be an array")
         if len(expected) > 100:
             raise ValueError("expected_findings must contain at most 100 items")
+        replay_labels({"expected": expected})
         seen = set()
         for item in expected:
             if not isinstance(item, dict):
@@ -387,10 +399,12 @@ class EvolutionEngine:
 
         decision = "deferred"
         reason = ""
-        candidate_metrics = self._empty_metrics(len(cases))
-        baseline_metrics = self._empty_metrics(len(cases))
-        candidate_holdout = self._empty_metrics(len(holdout_cases))
-        baseline_holdout = self._empty_metrics(len(holdout_cases))
+        validation_counts = replay_inventory(cases)
+        holdout_counts = replay_inventory(holdout_cases)
+        candidate_metrics = {**self._empty_metrics(len(cases)), **validation_counts}
+        baseline_metrics = {**self._empty_metrics(len(cases)), **validation_counts}
+        candidate_holdout = {**self._empty_metrics(len(holdout_cases)), **holdout_counts}
+        baseline_holdout = {**self._empty_metrics(len(holdout_cases)), **holdout_counts}
         gates = {
             "safety": safety["safety_passed"] and safety["completeness"] == 1.0,
             "validation_dataset_ready": len(cases) >= self.min_cases,
@@ -623,6 +637,8 @@ class EvolutionEngine:
             "score": None, "precision": None, "recall": None, "f1": None,
             "severity_accuracy": None, "high_severity_recall": None, "clean_accuracy": None,
             "cases": case_count, "positive_cases": 0, "clean_cases": 0,
+            "no_comment_cases": 0, "no_comment_accuracy": None,
+            "scored_no_comment_cases": 0, "scored_clean_cases": 0, "scored_risk_cases": 0,
             "expected_findings": 0, "predicted_findings": 0, "execution_failures": 0,
             "successful_cases": 0, "success_rate": None, "errors": [], "case_results": [],
         }
