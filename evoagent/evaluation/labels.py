@@ -1,6 +1,8 @@
 """Annotation states shared by PR scoring, replay and readiness checks."""
 from typing import Dict, List, Tuple
 
+from ..domain.finding_identity import RULE_TO_CWE, is_valid_cwe, is_valid_rule_id
+
 
 # These generators explicitly construct negative cases with empty labels.
 _FIXTURE_KINDS = ("offline-fixture", "mutation-synthetic", "synthetic-controlled")
@@ -12,6 +14,30 @@ def validate_split(split: str) -> None:
     """Reject unknown groups before invoking reviewers or reassigning repositories."""
     if split not in SPLITS:
         raise ValueError("split must be train, validation or holdout")
+
+
+def location_only(item: dict) -> bool:
+    return "rule_id" not in item and "cwe" not in item
+
+
+def validate_identity(item: dict, *, legacy_replay: bool = False) -> None:
+    """Only old replay labels with both keys absent can rely on location."""
+    if location_only(item):
+        if legacy_replay:
+            return
+        raise ValueError("finding requires rule_id or cwe")
+    rule = item.get("rule_id")
+    if "rule_id" in item and not is_valid_rule_id(rule):
+        raise ValueError("invalid finding rule_id")
+    rule = str(rule or "").strip().upper()
+    if rule.startswith("CWE-") and not is_valid_cwe(rule):
+        raise ValueError("invalid CWE identifier in rule_id")
+    if "cwe" in item:
+        if not is_valid_cwe(item["cwe"]):
+            raise ValueError("cwe must use the CWE-<number> format")
+        mapped = RULE_TO_CWE.get(rule, rule if is_valid_cwe(rule) else "")
+        if mapped and mapped != item["cwe"].strip().upper():
+            raise ValueError("finding rule_id conflicts with cwe")
 
 
 def case_labels(
@@ -57,7 +83,10 @@ def replay_labels(case: dict) -> Tuple[str, List[dict]]:
     row = {"expected_findings": findings}
     if not findings:
         row["label_status"] = "confirmed_clean"
-    return case_labels(row)
+    group, actionable = case_labels(row)
+    for item in findings:
+        validate_identity(item, legacy_replay=True)
+    return group, actionable
 
 
 def replay_inventory(cases: List[dict]) -> dict:
@@ -69,6 +98,7 @@ def replay_inventory(cases: List[dict]) -> dict:
         "clean_cases": sum(group == "clean" for group, _ in labels),
         "no_comment_cases": sum(group == "no_comment" for group, _ in labels),
         "expected_findings": sum(len(items) for _, items in labels),
+        "location_only_expected": sum(location_only(item) for _, items in labels for item in items),
     }
 
 

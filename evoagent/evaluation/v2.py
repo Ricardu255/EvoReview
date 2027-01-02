@@ -21,7 +21,7 @@ from .arms import (  # noqa: F401 - re-exported for compatibility
     product_reviewer_factories,
 )
 from .harness import EndToEndEvaluationHarness, dataset_fingerprint
-from .labels import LABEL_COUNTS, case_labels, label_gates
+from .labels import LABEL_COUNTS, case_labels, label_gates, validate_identity
 from .scoring import meets, metric_delta, ratio
 from ..adapters.llm import JsonChatClient
 
@@ -49,6 +49,7 @@ def validate_real_dataset(cases: List[dict], minimum_cases: int = 300) -> Dict[s
                 raise ValueError(
                     "human labels require severity, path and line/start_line"
                 )
+            validate_identity(finding)
     overlaps = {}
     splits = sorted(repositories_by_split)
     for index, left in enumerate(splits):
@@ -225,7 +226,7 @@ class ProductionEvaluationHarness(EndToEndEvaluationHarness):
 
 DEFAULT_COMPARISON_METRICS = (
     "f1", "precision", "recall", "high_risk_recall",
-    "severity_accuracy", "clean_accuracy", "exact_line_accuracy",
+    "severity_accuracy", "severity_threshold_rate", "clean_accuracy", "exact_line_accuracy",
     "evidence_accuracy", "invalid_comments_per_pr",
     "average_total_tokens_per_pr", "average_latency_ms_per_pr",
     "average_cost_usd_per_pr", "failure_rate",

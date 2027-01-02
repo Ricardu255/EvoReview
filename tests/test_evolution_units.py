@@ -9,7 +9,7 @@ from evoagent.agent.reviewers import LocalRuleReviewer
 
 
 DIFF = "--- a/app.py\n+++ b/app.py\n@@ -0,0 +1 @@\n+result = eval(raw)\n"
-EXPECTED = [{"path": "app.py", "line": 1, "min_severity": "high"}]
+EXPECTED = [{"path": "app.py", "line": 1, "min_severity": "high", "rule_id": "SEC-EVAL"}]
 
 
 class FakeStore:
@@ -99,7 +99,7 @@ class ValidateCaseTests(unittest.TestCase):
 
     def test_rejects_duplicate_expected_findings(self):
         self.assert_invalid(expected=[
-            {"path": "app.py", "line": 1}, {"path": "app.py", "line": 1},
+            dict(EXPECTED[0]), dict(EXPECTED[0]),
         ])
 
     def test_add_case_strips_and_truncates_metadata(self):

@@ -139,6 +139,7 @@ def main() -> None:
         key: metrics.get(key) for key in (
             "execution_failures", "failure_rate", "execution_success_rate",
             "precision", "recall", "f1", "high_risk_recall", "clean_accuracy",
+            "severity_accuracy", "severity_threshold_rate",
             "precision_normalized", "recall_normalized", "f1_normalized",
             "clean_accuracy_normalized",
             "exact_line_accuracy", "evidence_accuracy",

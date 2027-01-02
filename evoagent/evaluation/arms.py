@@ -11,7 +11,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional
 
 from ..agent.reviewer import AgenticReviewer
-from ..domain.finding_identity import canonical_identity
+from ..domain.finding_identity import RULE_TO_CWE, canonical_identity
 from ..adapters.llm import JsonChatClient
 from ..domain.models import Finding, Severity
 from ..agent.reviewers import LocalRuleReviewer, Reviewer
@@ -92,6 +92,11 @@ class _EvaluationTaskStore:
         return {}
 
 
+_SHARED_CWES = {
+    cwe for cwe, count in Counter(RULE_TO_CWE.values()).items() if count > 1
+}
+
+
 class SingleModelReviewer(Reviewer):
     """One-call model baseline, optionally merged with the shared 14 rules."""
 
@@ -155,10 +160,12 @@ class SingleModelReviewer(Reviewer):
     def _merge(findings: List[Finding]) -> List[Finding]:
         merged = {}
         for finding in findings:
-            key = (
-                finding.path, int(finding.line),
-                canonical_identity(finding.rule_id, finding.cwe),
-            )
+            rule = str(finding.rule_id or "").strip().upper()
+            identity = canonical_identity(rule, finding.cwe)
+            # Do not collapse different known rules in a shared CWE family.
+            if rule in RULE_TO_CWE and identity in _SHARED_CWES:
+                identity = "RULE:" + rule
+            key = (finding.path, int(finding.line), identity)
             current = merged.get(key)
             if current is None or finding.confidence > current.confidence:
                 merged[key] = finding

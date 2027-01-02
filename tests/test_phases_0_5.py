@@ -177,10 +177,13 @@ class PhaseImplementationTests(unittest.TestCase):
                 "source": {"kind": "public-github-pr"}, "diff": DIFF,
                 "expected_findings": [{
                     "severity": "critical", "path": "app.py", "start_line": 1,
-                    "should_comment": True,
+                    "should_comment": True, "rule_id": "SEC-EVAL",
                 }],
             })
         self.assertTrue(validate_real_dataset(cases)["ready"])
+        del cases[-1]["expected_findings"][0]["rule_id"]
+        with self.assertRaisesRegex(ValueError, "rule_id or cwe"):
+            validate_real_dataset(cases)
 
 
 if __name__ == "__main__":

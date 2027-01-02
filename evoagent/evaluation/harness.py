@@ -9,12 +9,14 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from ..domain.diff_parser import parse_unified_diff
 from ..domain.finding_identity import (
-    RULE_TO_CWE, canonical_identity, normalized_identity,
+    RULE_TO_CWE, canonical_identity, is_valid_cwe, normalized_identity,
 )
 from ..domain.models import Finding, Severity
 from ..agent.reviewers import Reviewer
 from ..adapters.verifier import RepairVerifier
-from .labels import LABEL_COUNTS, SPLITS, case_labels, label_gates, validate_split
+from .labels import (
+    LABEL_COUNTS, SPLITS, case_labels, label_gates, location_only, validate_identity, validate_split,
+)
 from .scoring import detection, meets, metric_delta, ratio
 
 
@@ -76,7 +78,8 @@ def validate_case(case: dict, line_number: int = 0) -> None:
         (_normalized_path(item.path), int(item.line)) for item in parsed.added_lines
     }
     for expected in case["expected_findings"]:
-        for field in ("path", "start_line", "end_line", "cwe", "severity"):
+        validate_identity(expected)
+        for field in ("path", "start_line", "end_line", "severity"):
             if field not in expected:
                 raise ValueError("%s finding is missing %s" % (prefix, field))
         if str(expected["severity"]).lower() not in SEVERITY_RANK:
@@ -99,19 +102,27 @@ def _normalized_path(path: str) -> str:
 
 def _candidate_edges(
     expected: List[dict], predicted: List[Finding], line_tolerance: int,
-    normalizer=canonical_identity,
+    normalizer=canonical_identity, *, legacy_replay: bool = False,
 ) -> Dict[int, List[Tuple[int, int]]]:
     edges: Dict[int, List[Tuple[int, int]]] = {}
     for expected_index, truth in enumerate(expected):
         start = int(truth["start_line"])
         end = int(truth["end_line"])
         truth_path = _normalized_path(str(truth["path"]))
-        truth_identity = normalizer(
-            truth.get("rule_id", ""), truth.get("cwe", "")
-        )
+        truth_rule = truth.get("rule_id", "").strip().upper()
+        # Earlier prompt proofs stored a CWE in rule_id without a separate cwe.
+        cwe = truth_rule if is_valid_cwe(truth_rule) else truth.get("cwe", "")
+        truth_identity = normalizer(truth_rule, cwe)
+        if not truth_identity and not (legacy_replay and location_only(truth)):
+            raise ValueError("missing finding identity")
         options = []
         for predicted_index, finding in enumerate(predicted):
             if _normalized_path(finding.path) != truth_path:
+                continue
+            # A shared CWE alone cannot override two distinct catalog rules.
+            predicted_rule = str(finding.rule_id or "").strip().upper()
+            if (truth_rule in RULE_TO_CWE and predicted_rule in RULE_TO_CWE
+                    and truth_rule != predicted_rule):
                 continue
             if truth_identity and normalizer(
                 finding.rule_id, finding.cwe or ""
@@ -129,13 +140,15 @@ def _candidate_edges(
 
 def one_to_one_match(
     expected: List[dict], predicted: List[Finding], line_tolerance: int = 2,
-    normalizer=canonical_identity,
+    normalizer=canonical_identity, *, legacy_replay: bool = False,
 ) -> List[Match]:
     """Maximize pair count, then minimize total line distance.
 
     Canonical traversal breaks ties independently of input order. Severity
     agreement and risk are scoring outputs, never part of the edge cost.
     """
+    for truth in expected:
+        validate_identity(truth, legacy_replay=legacy_replay)
     if not expected or not predicted:
         return []
 
@@ -154,7 +167,7 @@ def one_to_one_match(
     right = sorted(range(len(predicted)), key=prediction_key)
     edges = _candidate_edges(
         [expected[i] for i in left], [predicted[j] for j in right],
-        line_tolerance, normalizer,
+        line_tolerance, normalizer, legacy_replay=legacy_replay,
     )
     pairs = _minimum_distance_matching(edges)
     matches = [
@@ -340,6 +353,8 @@ class EndToEndEvaluationHarness:
         for case in cases:
             validate_split(case.get("split"))
             case_labels(case)
+            for item in case["expected_findings"]:
+                validate_identity(item)
         for case in cases:
             result = self._run_case(reviewer, case)
             case_results.append(result)
@@ -385,7 +400,7 @@ class EndToEndEvaluationHarness:
             "tp": 0,
             "fp": 0,
             "fn": 0,
-            "severity_hits": 0,
+            "severity_hits": 0, "severity_threshold_hits": 0,
             "high_total": sum(
                 str(item["severity"]).lower() in {"high", "critical"} for item in expected
             ),
@@ -448,10 +463,12 @@ class EndToEndEvaluationHarness:
             for match in matches:
                 truth = expected[match.expected_index]
                 finding = findings[match.predicted_index]
-                severity_hit = finding.severity.value == str(truth["severity"]).lower()
-                high = str(truth["severity"]).lower() in {"high", "critical"}
+                target = str(truth["severity"]).lower()
+                severity_hit = finding.severity.value == target
+                meets_target = SEVERITY_RANK[finding.severity.value] >= SEVERITY_RANK[target]
                 result["severity_hits"] += int(severity_hit)
-                result["high_hits"] += int(high)
+                result["severity_threshold_hits"] += int(meets_target)
+                result["high_hits"] += int(target in {"high", "critical"} and meets_target)
                 matched_expected.add(match.expected_index)
                 result["matches"].append({
                     "expected_index": match.expected_index,
@@ -465,6 +482,7 @@ class EndToEndEvaluationHarness:
                     "expected_severity": truth["severity"],
                     "predicted_severity": finding.severity.value,
                     "severity_hit": severity_hit,
+                    "severity_threshold_met": meets_target,
                     "location_distance": match.location_distance,
                 })
                 if self.repairer is not None:
@@ -498,6 +516,7 @@ class EndToEndEvaluationHarness:
         return {
             "cases": 0, **dict.fromkeys(LABEL_COUNTS, 0), "tp": 0, "fp": 0,
             "fn": 0, "severity_hits": 0, "high_total": 0, "high_hits": 0,
+            "severity_threshold_hits": 0, "severity_threshold_total": 0,
             "scored_cases": 0, "scored_clean_cases": 0, "scored_risk_cases": 0,
             "clean_hits": 0, "execution_successes": 0, "repair_attempted": 0,
             "static_repair_attempted": 0, "static_repair_passed": 0,
@@ -524,6 +543,9 @@ class EndToEndEvaluationHarness:
             "repair_passed",
         ):
             totals[field] += int(result[field])
+        if "severity_threshold_hits" in result:
+            totals["severity_threshold_hits"] += int(result["severity_threshold_hits"])
+            totals["severity_threshold_total"] += int(result["tp"])
         totals["clean_hits"] += int(result["clean_hit"])
         for field in (
             "tp_normalized", "fp_normalized", "fn_normalized",
@@ -546,6 +568,9 @@ class EndToEndEvaluationHarness:
             **{key + "_normalized": value for key, value in normalized.items()},
             "execution_failures": totals["cases"] - totals["execution_successes"],
             "severity_accuracy": ratio(totals["severity_hits"], totals["tp"]),
+            "severity_threshold_rate": ratio(
+                totals["severity_threshold_hits"], totals["severity_threshold_total"],
+            ),
             "high_risk_recall": ratio(totals["high_hits"], totals["high_total"]),
             "clean_accuracy": ratio(totals["clean_hits"], totals["scored_clean_cases"]),
             "clean_accuracy_normalized": ratio(
@@ -580,7 +605,7 @@ def comparison_summary(
     minimum_e2e_fix_rate: float = 0.60,
 ) -> Dict[str, Any]:
     metrics = (
-        "precision", "recall", "f1", "severity_accuracy", "high_risk_recall",
+        "precision", "recall", "f1", "severity_accuracy", "severity_threshold_rate", "high_risk_recall",
         "clean_accuracy", "execution_success_rate", "safe_fix_rate",
         "e2e_security_fix_rate",
     )
@@ -651,7 +676,7 @@ def comparison_summary(
         "baseline": baseline["name"],
         "candidate": candidate["name"],
         "deltas": {
-            metric: metric_delta(after[metric], before[metric])
+            metric: metric_delta(after.get(metric), before.get(metric))
             for metric in metrics
         },
         "release_gate": {

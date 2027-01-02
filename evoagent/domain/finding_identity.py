@@ -132,6 +132,11 @@ def canonical_cwe(rule_id: Any = "", cwe: Any = "") -> str:
     return explicit if _CWE_RE.fullmatch(explicit) else ""
 
 
+def is_valid_rule_id(value: Any) -> bool:
+    """Check the same identifier syntax used by declared project rules."""
+    return isinstance(value, str) and bool(_RULE_ID_RE.fullmatch(value.strip().upper()))
+
+
 def is_valid_cwe(value: Any) -> bool:
     """Validate the transport format for an explicit CWE value."""
     return bool(_CWE_RE.fullmatch(str(value or "").strip()))
