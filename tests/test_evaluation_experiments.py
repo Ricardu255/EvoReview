@@ -121,7 +121,7 @@ def labelled_case(identifier, split, rule_id="SEC-PATH-TRAVERSAL"):
         "diff": DIFF,
         "expected_findings": [{
             "path": "app.py", "start_line": 1, "end_line": 1,
-            "rule_id": rule_id, "cwe": rule_id, "severity": "high",
+            "rule_id": rule_id, "severity": "high",
             "should_comment": True,
         }],
     }

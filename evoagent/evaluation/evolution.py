@@ -7,11 +7,10 @@ import uuid
 from typing import Any, Callable, Dict, List, Optional
 
 from ..domain.diff_parser import parse_unified_diff
-from .harness import one_to_one_match
+from .harness import SEVERITY_RANK, one_to_one_match
 from .scoring import detection, meets, protected_changes, ratio
-from ..domain.finding_identity import canonical_identity, is_valid_cwe
 from ..time_utils import utc_now
-from .labels import SPLITS, replay_inventory, replay_labels
+from .labels import SPLITS, location_only, replay_inventory, replay_labels, validate_identity
 
 
 DEFAULT_PROMPT = (
@@ -23,17 +22,23 @@ DEFAULT_EVALUATION_CASES = [
     {
         "name": "security-dynamic-execution",
         "diff": "--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-old\n+result = eval(user_input)\n",
-        "expected": [{"path": "app.py", "line": 1, "min_severity": "high"}],
+        "expected": [{
+            "path": "app.py", "line": 1, "min_severity": "high", "rule_id": "SEC-EVAL",
+        }],
     },
     {
         "name": "security-hardcoded-secret",
         "diff": "--- a/config.py\n+++ b/config.py\n@@ -1 +1 @@\n-old\n+api_key = \"production-secret\"\n",
-        "expected": [{"path": "config.py", "line": 1, "min_severity": "high"}],
+        "expected": [{
+            "path": "config.py", "line": 1, "min_severity": "high", "rule_id": "SEC-HARDCODED-SECRET",
+        }],
     },
     {
         "name": "reliability-swallowed-error",
         "diff": "--- a/jobs.py\n+++ b/jobs.py\n@@ -1 +1 @@\n-old\n+except Exception: pass\n",
-        "expected": [{"path": "jobs.py", "line": 1, "min_severity": "medium"}],
+        "expected": [{
+            "path": "jobs.py", "line": 1, "min_severity": "medium", "rule_id": "REL-EMPTY-EXCEPT",
+        }],
     },
     {
         "name": "clean-parameterized-query",
@@ -49,7 +54,9 @@ DEFAULT_EVALUATION_CASES = [
         "name": "holdout-security-shell-execution",
         "split": "holdout",
         "diff": "--- a/runner.py\n+++ b/runner.py\n@@ -1 +1 @@\n-old\n+subprocess.run(command, shell=True)\n",
-        "expected": [{"path": "runner.py", "line": 1, "min_severity": "high"}],
+        "expected": [{
+            "path": "runner.py", "line": 1, "min_severity": "high", "rule_id": "SEC-SUBPROCESS-SHELL",
+        }],
     },
     {
         "name": "holdout-clean-environment-secret",
@@ -59,7 +66,14 @@ DEFAULT_EVALUATION_CASES = [
     },
 ]
 
-SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+def _match_label(item: dict) -> dict:
+    """Preserve rule identity and the complete line range in legacy replay."""
+    start = int(item.get("line", item.get("start_line")))
+    return {**item, "start_line": start, "end_line": int(item.get("end_line", start))}
+
+
+def _severity_target(item: dict) -> str:
+    return str(item.get("severity", item.get("min_severity", "low"))).lower()
 
 
 class RegressionEvaluator:
@@ -76,6 +90,7 @@ class RegressionEvaluator:
         true_positive = false_positive = false_negative = 0
         severity_hits = matched = clean_hits = clean_total = 0
         high_severity_hits = high_severity_total = 0
+        exact_total = threshold_hits = threshold_total = location_hits = 0
         expected_total = predicted_total = scored_clean = scored_positive = 0
         no_comment_hits = scored_no_comment = 0
         errors = []
@@ -97,44 +112,34 @@ class RegressionEvaluator:
                         predicted[key] = severity
                         predicted_findings_by_key[key] = finding
 
-                # Use the same canonical CWE/path/location matcher as the
-                # production accuracy harness. Legacy cases without a CWE or
-                # rule_id remain wildcard-by-location for compatibility.
-                match_expected = [
-                    {
-                        # Keep distinct labels distinguishable after identity projection.
-                        "label": item,
-                        "path": item["path"],
-                        "start_line": int(item.get("line", item.get("start_line"))),
-                        "end_line": int(item.get("end_line", item.get("line", item.get("start_line")))),
-                        "cwe": canonical_identity(
-                            item.get("rule_id", ""), item.get("cwe", "")
-                        ) if item.get("rule_id") or item.get("cwe") else "",
-                    }
-                    for item in expected_items
-                ]
+                match_expected = [_match_label(item) for item in expected_items]
                 predicted_findings = [predicted_findings_by_key[key] for key in predicted]
                 matches = one_to_one_match(
                     match_expected, predicted_findings,
-                    line_tolerance=self.line_tolerance,
+                    line_tolerance=self.line_tolerance, legacy_replay=True,
                 )
                 matched_predicted = {item.predicted_index for item in matches}
                 tp = len(matches)
-                severity_ok = high_hits = 0
+                exact = exact_support = passed = threshold_support = high_hits = positional = 0
                 for match in matches:
                     expected = expected_items[match.expected_index]
-                    finding = predicted_findings[match.predicted_index]
-                    minimum = str(expected.get("min_severity", expected.get("severity", "low"))).lower()
-                    severity_passed = SEVERITY_RANK[finding.severity.value] >= SEVERITY_RANK[minimum]
-                    severity_ok += int(severity_passed)
-                    if SEVERITY_RANK[minimum] >= SEVERITY_RANK["high"]:
-                        high_hits += int(severity_passed)
+                    predicted_level = predicted_findings[match.predicted_index].severity.value
+                    positional += int(location_only(expected))
+                    target = _severity_target(expected)
+                    if "severity" in expected:
+                        exact_support += 1
+                        exact += int(predicted_level == target)
+                    if "severity" in expected or "min_severity" in expected:
+                        threshold_support += 1
+                        meets_target = SEVERITY_RANK[predicted_level] >= SEVERITY_RANK[target]
+                        passed += int(meets_target)
+                        if not location_only(expected) and target in {"high", "critical"}:
+                            high_hits += int(meets_target)
 
                 fp = len(predicted_findings) - len(matched_predicted)
                 fn = len(expected_items) - tp
                 case_high_total = sum(
-                    SEVERITY_RANK[str(item.get("min_severity", item.get("severity", "low"))).lower()]
-                    >= SEVERITY_RANK["high"]
+                    not location_only(item) and _severity_target(item) in {"high", "critical"}
                     for item in expected_items
                 )
                 predicted_total += len(predicted)
@@ -145,7 +150,11 @@ class RegressionEvaluator:
                 false_positive += fp
                 false_negative += fn
                 matched += tp
-                severity_hits += severity_ok
+                severity_hits += exact
+                exact_total += exact_support
+                threshold_hits += passed
+                threshold_total += threshold_support
+                location_hits += positional
                 high_severity_total += case_high_total
                 high_severity_hits += high_hits
                 if group == "clean":
@@ -154,26 +163,30 @@ class RegressionEvaluator:
                     no_comment_hits += int(not predicted)
                 case_results.append({
                     "id": case.get("id"), "name": case["name"], "tp": tp, "fp": fp, "fn": fn,
-                    "findings": len(predicted), "severity_hits": severity_ok, "error": None,
+                    "findings": len(predicted), "severity_hits": exact,
+                    "severity_threshold_hits": passed, "location_only_hits": positional,
+                    "identity_hits": tp - positional, "error": None,
                 })
             except Exception as exc:
                 # The exception is an execution failure, with no quality observation.
                 errors.append({"name": case["name"], "error": str(exc)[:500]})
                 case_results.append({
                     "id": case.get("id"), "name": case["name"], "tp": 0, "fp": 0,
-                    "fn": 0, "findings": 0, "severity_hits": 0,
+                    "fn": 0, "findings": 0, "severity_hits": 0, "severity_threshold_hits": 0,
+                    "location_only_hits": 0, "identity_hits": 0,
                     "error": str(exc)[:500],
                 })
 
         quality = detection(true_positive, false_positive, false_negative)
-        severity_accuracy = ratio(severity_hits, matched)
+        severity_accuracy = ratio(severity_hits, exact_total)
+        threshold_rate = ratio(threshold_hits, threshold_total)
         clean_accuracy = ratio(clean_hits, scored_clean)
         successful_cases = len(cases) - len(errors)
         components = []
         if scored_positive:
             components.append((quality["f1"], 0.65))
-            if severity_accuracy is not None:
-                components.append((severity_accuracy, 0.15))
+            if threshold_rate is not None:
+                components.append((threshold_rate, 0.15))
         if scored_clean + scored_no_comment:
             negative_accuracy = ratio(clean_hits + no_comment_hits, scored_clean + scored_no_comment)
             components.append((negative_accuracy, 0.20))
@@ -188,6 +201,10 @@ class RegressionEvaluator:
             "score": round(score, 4) if score is not None else None,
             **quality,
             "severity_accuracy": severity_accuracy,
+            "severity_threshold_rate": threshold_rate,
+            "location_only_expected": sum(location_only(item) for _, items in labels for item in items),
+            "location_only_hits": location_hits,
+            "identity_hits": matched - location_hits,
             "high_severity_recall": ratio(high_severity_hits, high_severity_total),
             "clean_accuracy": clean_accuracy,
             "scored_clean_cases": scored_clean,
@@ -212,7 +229,7 @@ def replay_protection(candidate: dict, baseline: dict, tolerance: float) -> dict
     """Compare supported replay metrics and reject incomplete executions."""
     protected = ["score", "precision", "recall", "high_severity_recall", "success_rate"]
     if baseline.get("positive_cases", 0):
-        protected.append("severity_accuracy")
+        protected.extend(("severity_accuracy", "severity_threshold_rate"))
     if baseline.get("clean_cases", 0):
         protected.append("clean_accuracy")
     if baseline.get("no_comment_cases", 0):
@@ -301,15 +318,13 @@ class EvolutionEngine:
                 for changed_path, changed_line in valid_locations
             ):
                 raise ValueError("expected finding must point to an added line: %s:%s" % (path, start_line))
-            minimum = item.get("min_severity", item.get("severity", "low"))
-            if str(minimum).lower() not in SEVERITY_RANK:
-                raise ValueError("invalid min_severity")
-            rule_id = str(item.get("rule_id", "")).strip()
-            if "rule_id" in item and (not rule_id or len(rule_id) > 80):
-                raise ValueError("rule_id must be non-empty and at most 80 characters")
-            if "cwe" in item and not is_valid_cwe(item.get("cwe")):
-                raise ValueError("cwe must use the CWE-<number> format")
-            identity = (path, start_line, end_line, rule_id)
+            for field in ("severity", "min_severity"):
+                if field in item and str(item[field]).lower() not in SEVERITY_RANK:
+                    raise ValueError("invalid %s" % field)
+            validate_identity(item)
+            # A redundant mapped CWE must not turn one rule into two labels.
+            identifier = (item.get("rule_id") or item["cwe"]).strip().upper()
+            identity = (path, start_line, end_line, identifier)
             if identity in seen:
                 raise ValueError(
                     "duplicate expected finding: %s:%s:%s"
@@ -635,7 +650,9 @@ class EvolutionEngine:
             "schema_version": 2,
             "reviewer": "",
             "score": None, "precision": None, "recall": None, "f1": None,
-            "severity_accuracy": None, "high_severity_recall": None, "clean_accuracy": None,
+            "severity_accuracy": None, "severity_threshold_rate": None,
+            "high_severity_recall": None, "clean_accuracy": None,
+            "location_only_expected": 0, "location_only_hits": 0, "identity_hits": 0,
             "cases": case_count, "positive_cases": 0, "clean_cases": 0,
             "no_comment_cases": 0, "no_comment_accuracy": None,
             "scored_no_comment_cases": 0, "scored_clean_cases": 0, "scored_risk_cases": 0,

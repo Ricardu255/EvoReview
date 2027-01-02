@@ -73,7 +73,8 @@ class PromptEvolutionProofUnitTests(unittest.TestCase):
         self.assertEqual("validation", converted["split"])
         self.assertEqual([{
             "path": "app.py", "line": 1, "rule_id": "SEC-WEAK-HASH",
-            "min_severity": "medium",
+            "min_severity": "medium", "severity": "medium", "cwe": "CWE-328",
+            "start_line": 1, "end_line": 1,
         }], converted["expected"])
         self.assertEqual("public-github-pr", converted["source"])
 
@@ -86,12 +87,13 @@ class PromptEvolutionProofUnitTests(unittest.TestCase):
 
     def test_metric_delta_covers_every_public_metric_and_rounds(self):
         baseline = {name: 0.5 for name in (
-            "score", "precision", "recall", "f1", "severity_accuracy",
+            "score", "precision", "recall", "f1", "severity_accuracy", "severity_threshold_rate",
             "high_severity_recall", "clean_accuracy", "success_rate",
         )}
         candidate = {name: 0.666666 for name in baseline}
         delta = _metric_delta(candidate, baseline)
-        self.assertEqual(8, len(delta))
+        self.assertEqual(9, len(delta))
+        self.assertEqual(0.1667, delta["severity_threshold_rate"])
         self.assertEqual(0.1667, delta["score"])
 
     def test_prompt_hash_is_stable(self):

@@ -211,7 +211,7 @@ class EndToEndEvaluationTests(unittest.TestCase):
 
         labels = [
             {"path": "a.py", "line": 1, "rule_id": rule, "cwe": "CWE-95",
-             "min_severity": level}
+             "severity": level}
             for rule, level in (("MODEL-LABEL", "low"), ("SEC-EVAL", "high"))
         ]
         evaluator = RegressionEvaluator(lambda _: FixedReviewer())
@@ -224,6 +224,7 @@ class EndToEndEvaluationTests(unittest.TestCase):
             report = evaluator.run("prompt", [case])
             self.assertEqual([], report["errors"])
             scores.append(report["severity_accuracy"])
+        self.assertIsNotNone(scores[0])
         self.assertEqual(scores[0], scores[1])
 
     def test_prompt_replay_accepts_model_label_when_cwe_is_canonical(self):

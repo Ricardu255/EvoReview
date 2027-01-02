@@ -8,6 +8,7 @@ import statistics
 from typing import Callable, Iterable, List, Optional
 
 from ..domain.diff_parser import parse_unified_diff
+from ..domain.finding_identity import canonical_cwe
 from .harness import FixtureRepairer, load_jsonl, one_to_one_match
 from .labels import case_labels, validate_split
 from .scoring import meets, metric_delta, protected_changes
@@ -35,7 +36,7 @@ def load_controlled_pr_cases(path: Optional[str] = None) -> List[dict]:
 
 ACCURACY_METRICS = (
     "precision", "recall", "f1", "high_risk_recall", "severity_accuracy",
-    "clean_accuracy", "exact_line_accuracy", "evidence_accuracy",
+    "severity_threshold_rate", "clean_accuracy", "exact_line_accuracy", "evidence_accuracy",
     "invalid_comments_per_pr", "static_repair_rate", "behavioral_tests_run",
     "safe_fix_rate", "e2e_security_fix_rate",
     "execution_success_rate", "failure_rate", "average_llm_calls_per_pr",
@@ -45,7 +46,7 @@ ACCURACY_METRICS = (
 
 SKILL_PROTECTED_METRICS = (
     "f1", "precision", "recall", "high_risk_recall", "severity_accuracy",
-    "clean_accuracy", "safe_fix_rate", "e2e_security_fix_rate",
+    "severity_threshold_rate", "clean_accuracy", "safe_fix_rate", "e2e_security_fix_rate",
     "execution_success_rate",
 )
 
@@ -393,7 +394,7 @@ class SkillEvolutionExperimentSuite:
                     "category": "missed_issue",
                     "payload": {"finding": {
                         "rule_id": str(truth.get("rule_id") or truth["cwe"]),
-                        "cwe": str(truth["cwe"]),
+                        "cwe": canonical_cwe(truth.get("rule_id"), truth.get("cwe")),
                         "severity": str(truth["severity"]),
                         "path": str(truth["path"]),
                         "line": int(truth["start_line"]),

@@ -252,7 +252,7 @@ class DatasetValidationTests(unittest.TestCase):
             "source": {"kind": source}, "diff": "--- a/a.py\n+++ b/a.py\n@@ -0,0 +1 @@\n+x\n",
             "expected_findings": findings if findings is not None else [{
                 "path": "a.py", "start_line": 1, "end_line": 1,
-                "severity": "high", "should_comment": True,
+                "severity": "high", "should_comment": True, "cwe": "CWE-95",
             }],
         }
 
@@ -400,7 +400,7 @@ class BootstrapAndAblationTests(unittest.TestCase):
             "diff": "--- a/a.py\n+++ b/a.py\n@@ -0,0 +1 @@\n+x = 1\n",
             "expected_findings": [{
                 "path": "a.py", "start_line": 1, "end_line": 1,
-                "severity": "low", "should_comment": True,
+                "severity": "low", "should_comment": True, "cwe": "CWE-532",
             }],
         }]
         report = suite.run(cases)

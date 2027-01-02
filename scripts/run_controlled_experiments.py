@@ -52,6 +52,9 @@ def render_summary(report):
         )
     ))
     lines.extend([
+        "", "已匹配问题中，严重度完全一致率为 %s，达到标注等级的比例为 %s。" % (
+            pct(first.get("severity_accuracy")), pct(first.get("severity_threshold_rate")),
+        ),
         "", "## 实验二：受控离线五臂消融", "",
         "| 实验臂 | Precision | Recall | F1 | 高风险召回 | Clean accuracy | 无效评论/PR | 模拟角色调用/PR |",
         "|---|---:|---:|---:|---:|---:|---:|---:|",

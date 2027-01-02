@@ -14,7 +14,8 @@ import re
 from typing import Any, Dict, Iterable, List, Set
 
 from ..domain.diff_parser import parse_unified_diff
-from .harness import RULE_TO_CWE, dataset_fingerprint, load_jsonl, one_to_one_match
+from ..domain.finding_identity import canonical_cwe
+from .harness import dataset_fingerprint, load_jsonl, one_to_one_match
 from .evolution import DEFAULT_PROMPT, EvolutionEngine, RegressionEvaluator
 from .labels import case_labels
 from .scoring import metric_delta
@@ -78,10 +79,9 @@ class PromptPolicyReviewer(Reviewer):
 def _evolution_case(case: dict) -> dict:
     expected = [
         {
-            **(item if "should_comment" in item else {}),
-            "path": item["path"],
+            **item,
             "line": int(item["start_line"]),
-            "rule_id": item.get("rule_id", item["cwe"]),
+            "rule_id": item.get("rule_id") or item["cwe"],
             "min_severity": item["severity"],
         }
         for item in case["expected_findings"]
@@ -119,8 +119,8 @@ def _collect_feedback(store: TaskStore, cases: Iterable[dict], prompt: str) -> L
                 {"source": "prompt-evolution-proof", "case_id": case["id"]},
             )
             finding = {
-                "rule_id": expected.get("rule_id", expected["cwe"]),
-                "cwe": expected["cwe"],
+                "rule_id": expected.get("rule_id") or expected["cwe"],
+                "cwe": canonical_cwe(expected.get("rule_id"), expected.get("cwe")),
                 "path": expected["path"],
                 "line": expected["start_line"],
                 "severity": expected["severity"],
@@ -135,11 +135,11 @@ def _collect_feedback(store: TaskStore, cases: Iterable[dict], prompt: str) -> L
 
 def _metric_delta(candidate: dict, baseline: dict) -> dict:
     names = (
-        "score", "precision", "recall", "f1", "severity_accuracy",
+        "score", "precision", "recall", "f1", "severity_accuracy", "severity_threshold_rate",
         "high_severity_recall", "clean_accuracy", "success_rate",
     )
     return {
-        name: metric_delta(candidate[name], baseline[name])
+        name: metric_delta(candidate.get(name), baseline.get(name))
         for name in names
     }
 
@@ -329,6 +329,8 @@ def render_markdown(report: Dict[str, Any]) -> str:
         row("Precision", "precision", report["validation"]),
         row("Recall", "recall", report["validation"]),
         row("F1", "f1", report["validation"]),
+        row("严重度完全一致率", "severity_accuracy", report["validation"]),
+        row("严重度达标率", "severity_threshold_rate", report["validation"]),
         row("高风险召回率", "high_severity_recall", report["validation"]),
         row("干净样本准确率", "clean_accuracy", report["validation"]),
         row("综合得分", "score", report["validation"]),
@@ -340,6 +342,8 @@ def render_markdown(report: Dict[str, Any]) -> str:
         row("Precision", "precision", report["holdout"]),
         row("Recall", "recall", report["holdout"]),
         row("F1", "f1", report["holdout"]),
+        row("严重度完全一致率", "severity_accuracy", report["holdout"]),
+        row("严重度达标率", "severity_threshold_rate", report["holdout"]),
         row("高风险召回率", "high_severity_recall", report["holdout"]),
         row("干净样本准确率", "clean_accuracy", report["holdout"]),
         row("综合得分", "score", report["holdout"]),

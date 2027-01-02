@@ -128,6 +128,12 @@ Offline fixtures and generated controlled or mutation corpora keep their predefi
 
 ### Reading replay metrics
 
+PR labels and new replay labels need a valid `rule_id` or `cwe`. Omit unused fields. Empty, malformed or contradictory values are rejected. Different catalog rules stay distinct even if they share a CWE. A CWE-only label can match a reviewer with that category. Alias families apply only to normalized scoring.
+
+Only historical prompt and Skill replay accepts labels with both fields absent. Its overall detection score includes these location matches for continuity. Reports separate `location_only_expected`, `location_only_hits` and `identity_hits`. Only identity-bearing high or critical labels support high-risk recall. A prediction must match the identity and reach the labeled level. Lower predictions still count toward ordinary recall.
+
+For matched findings, `severity_accuracy` requires an exact level. `severity_threshold_rate` measures reaching or exceeding the target. A legacy `min_severity` alone supports only the threshold metric. The replay score uses that threshold rate. Earlier reports used different definitions for replay severity and PR high-risk recall. Re-evaluate both versions before comparing them.
+
 An executed review that returns no predictions can still miss a labeled risk. It has zero recall and F1, with undefined precision. F1 uses `2TP / (2TP + FP + FN)`. Missing denominators are `null` in JSON and `N/A` in text. A clean PR without predictions contributes to clean accuracy. It provides no evidence of detection.
 
 Failed executions remain in the case count and execution rate. Only successfully evaluated, labeled rows contribute to detection quality. Check `execution_failures` alongside the metrics. Any execution failure blocks production claims and promotion. The end-to-end repair rate still covers all risk PRs, and the safe-fix denominator still includes every attempted repair.
