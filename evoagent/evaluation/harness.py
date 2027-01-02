@@ -14,7 +14,7 @@ from ..domain.finding_identity import (
 from ..domain.models import Finding, Severity
 from ..agent.reviewers import Reviewer
 from ..adapters.verifier import RepairVerifier
-from .labels import LABEL_COUNTS, case_labels, label_gates
+from .labels import LABEL_COUNTS, SPLITS, case_labels, label_gates, validate_split
 from .scoring import detection, meets, metric_delta, ratio
 
 
@@ -63,7 +63,7 @@ def validate_case(case: dict, line_number: int = 0) -> None:
     for field in ("id", "repository", "pull_request", "split", "diff", "expected_findings"):
         if field not in case:
             raise ValueError("%s is missing %s" % (prefix, field))
-    if case["split"] not in {"train", "validation", "holdout"}:
+    if case["split"] not in SPLITS:
         raise ValueError("%s has invalid split" % prefix)
     parsed = parse_unified_diff(str(case["diff"]))
     if not parsed.files or not parsed.added_lines:
@@ -336,13 +336,17 @@ class EndToEndEvaluationHarness:
         started = time.monotonic()
         totals = self._empty_totals()
         case_results = []
+        cases = list(cases)
+        for case in cases:
+            validate_split(case.get("split"))
+            case_labels(case)
         for case in cases:
             result = self._run_case(reviewer, case)
             case_results.append(result)
             self._accumulate(totals, result)
         metrics = self._metrics(totals)
         by_split = {}
-        for split in ("train", "validation", "holdout"):
+        for split in SPLITS:
             selected = [item for item in case_results if item["split"] == split]
             split_totals = self._empty_totals()
             for item in selected:

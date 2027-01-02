@@ -12,6 +12,7 @@ from .scoring import meets
 from ..agent.reviewers import Reviewer
 from .skills import AgentSkill, SKILL_NAME
 from ..time_utils import utc_now
+from .labels import replay_inventory
 
 
 ARTIFACT_SCHEMA_VERSION = 2
@@ -294,10 +295,12 @@ class SkillEvolutionEngine:
             }
         validation = self.store.list_evaluation_cases("validation", True, self.max_cases, tenant_id)
         holdout = self.store.list_evaluation_cases("holdout", True, self.max_cases, tenant_id)
-        baseline_metrics = self._empty_metrics(len(validation))
-        candidate_metrics = self._empty_metrics(len(validation))
-        baseline_holdout = self._empty_metrics(len(holdout))
-        candidate_holdout = self._empty_metrics(len(holdout))
+        validation_counts = replay_inventory(validation)
+        holdout_counts = replay_inventory(holdout)
+        baseline_metrics = {**self._empty_metrics(len(validation)), **validation_counts}
+        candidate_metrics = {**self._empty_metrics(len(validation)), **validation_counts}
+        baseline_holdout = {**self._empty_metrics(len(holdout)), **holdout_counts}
+        candidate_holdout = {**self._empty_metrics(len(holdout)), **holdout_counts}
         decision, reason = "deferred", ""
         gates = {
             "artifact_valid": True, "runtime_is_agent_skill": True,

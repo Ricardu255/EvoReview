@@ -222,7 +222,7 @@ class LabelReadinessTests(unittest.TestCase):
             self.assertEqual(0, report["dataset"]["clean_cases"])
 
     def test_prompt_proof_rejects_unsupported_groups_before_creating_storage(self):
-        for row, error in ((case(1), "unlabeled"), (case(1, comments=(False,)), "no_comment"),
+        for row, error in ((case(1), "unlabeled"), (case(1, comments=(False,)), "validation"),
                            (case(1, comments=(True,)), "holdout")):
             with self.subTest(error=error), tempfile.TemporaryDirectory() as root:
                 data, db = Path(root) / "data", Path(root) / "db"

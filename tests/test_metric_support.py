@@ -214,6 +214,7 @@ class MetricSupportTests(unittest.TestCase):
             "static-skill", "evolved-skill", "random-feedback-skill",
         )}
         summary = run_controlled_experiments.render_summary({
+            "dataset": {"cases": 100, "split_counts": {"train": 59, "validation": 20, "holdout": 21}},
             "experiment_one": {"metrics": metrics},
             "experiment_two": {"arms": arms, "comparisons": {
                 "scanner_vs_single": {"f1": {"delta": None}},
@@ -225,3 +226,4 @@ class MetricSupportTests(unittest.TestCase):
         })
         self.assertIn("N/A", summary)
         self.assertIn("deferred", summary)
+        self.assertIn("59 / 20 / 21", summary)

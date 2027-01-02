@@ -78,6 +78,7 @@ class PromptPolicyReviewer(Reviewer):
 def _evolution_case(case: dict) -> dict:
     expected = [
         {
+            **(item if "should_comment" in item else {}),
             "path": item["path"],
             "line": int(item["start_line"]),
             "rule_id": item.get("rule_id", item["cwe"]),
@@ -106,9 +107,10 @@ def _collect_feedback(store: TaskStore, cases: Iterable[dict], prompt: str) -> L
             continue
         parsed = parse_unified_diff(case["diff"])
         findings = reviewer.review(case["diff"], parsed)
-        matches = one_to_one_match(case["expected_findings"], findings)
+        _, actionable = case_labels(case)
+        matches = one_to_one_match(actionable, findings)
         matched = {item.expected_index for item in matches}
-        for index, expected in enumerate(case["expected_findings"]):
+        for index, expected in enumerate(actionable):
             if index in matched:
                 continue
             task_id = "feedback-%s-%s" % (case["id"], index)
@@ -148,19 +150,19 @@ def run_prompt_evolution_proof(dataset_path: str, database_path: str) -> Dict[st
     source_kinds = sorted({
         str((case.get("source") or {}).get("kind", "unknown")) for case in cases
     })
-    # The prompt store represents all empty truth as clean. Refuse categories
-    # it cannot preserve before opening the database or collecting feedback.
-    reviewed = []
+    # An empty stored list means confirmed clean. Never convert a pending row.
+    risk_splits = set()
     for case in cases:
-        group, actionable = case_labels(case)
-        if group in ("unlabeled", "no_comment"):
-            raise ValueError("prompt proof cannot represent %s cases" % group)
-        reviewed.append({**case, "expected_findings": actionable})
+        group, _ = case_labels(case)
+        if group == "unlabeled":
+            raise ValueError("prompt proof cannot represent unlabeled cases")
+        if group == "risk":
+            risk_splits.add(case["split"])
     for split in ("validation", "holdout"):
-        if not any(row["expected_findings"] for row in reviewed if row["split"] == split):
+        if split not in risk_splits:
             raise ValueError("prompt proof requires a risk case in %s" % split)
     store = TaskStore(database_path)
-    converted = [_evolution_case(case) for case in reviewed]
+    converted = [_evolution_case(case) for case in cases]
     for case in converted:
         store.save_evaluation_case(
             case["name"], case["split"], case["diff"], case["expected"],
@@ -176,7 +178,7 @@ def run_prompt_evolution_proof(dataset_path: str, database_path: str) -> Dict[st
     )
     feedback = (
         [] if baseline_validation["execution_failures"]
-        else _collect_feedback(store, reviewed, DEFAULT_PROMPT)
+        else _collect_feedback(store, cases, DEFAULT_PROMPT)
     )
     engine = EvolutionEngine(
         store,
