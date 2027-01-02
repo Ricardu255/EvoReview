@@ -20,13 +20,16 @@ from .arms import (  # noqa: F401 - re-exported for compatibility
     experiment_reviewer_factories,
     product_reviewer_factories,
 )
-from .harness import EndToEndEvaluationHarness, dataset_fingerprint, one_to_one_match
+from .harness import EndToEndEvaluationHarness, dataset_fingerprint
+from .labels import LABEL_COUNTS, case_labels, label_gates
 from ..adapters.llm import JsonChatClient
 
 
 def validate_real_dataset(cases: List[dict], minimum_cases: int = 300) -> Dict[str, Any]:
     repositories_by_split = {}
     cases_by_split = Counter()
+    labels = Counter()
+    risk_by_split = Counter()
     source_kinds = set()
     for case in cases:
         split = str(case.get("split", ""))
@@ -35,11 +38,10 @@ def validate_real_dataset(cases: List[dict], minimum_cases: int = 300) -> Dict[s
         repositories_by_split.setdefault(split, set()).add(str(case.get("repository", "")))
         cases_by_split[split] += 1
         source_kinds.add(str((case.get("source") or {}).get("kind", "unknown")))
-        if not isinstance(case.get("expected_findings"), list):
-            raise ValueError("every real PR must include human expected_findings")
+        group, _ = case_labels(case, require_should_comment=True)
+        labels[group + "_cases"] += 1
+        risk_by_split[split] += int(group == "risk")
         for finding in case["expected_findings"]:
-            if "should_comment" not in finding:
-                raise ValueError("human labels must include should_comment")
             if not all(key in finding for key in ("severity", "path")) or not (
                 "line" in finding or "start_line" in finding
             ):
@@ -56,7 +58,9 @@ def validate_real_dataset(cases: List[dict], minimum_cases: int = 300) -> Dict[s
     public_or_historical = source_kinds.issubset({
         "public-github-pr", "private-historical-pr",
     }) and bool(source_kinds)
+    coverage = label_gates(labels["unlabeled_cases"], risk_by_split)
     gates = {
+        **coverage,
         "minimum_300_cases": len(cases) >= minimum_cases,
         "real_provenance": public_or_historical,
         "repository_isolation": not overlaps,
@@ -66,6 +70,11 @@ def validate_real_dataset(cases: List[dict], minimum_cases: int = 300) -> Dict[s
     }
     return {
         "ready": all(gates.values()), "gates": gates, "cases": len(cases),
+        "labels_ready": all(coverage.values()),
+        **{key: labels[key] for key in LABEL_COUNTS},
+        "risk_cases_by_split": {
+            key: risk_by_split[key] for key in ("train", "validation", "holdout")
+        },
         "repositories": len({str(case.get("repository")) for case in cases}),
         "repositories_by_split": {
             key: len(value) for key, value in repositories_by_split.items()
@@ -98,12 +107,13 @@ class ProductionEvaluationHarness(EndToEndEvaluationHarness):
         recording = RecordingReviewer(reviewer)
         started = time.monotonic()
         result = super()._run_case(recording, case)
+        reviewed = result["label_group"] != "unlabeled"
         result.update({
             "invalid_comments": result["fp"],
             "exact_location_hits": 0,
             "evidence_hits": 0,
-            "accepted_comments": int(case.get("accepted_comments", 0) or 0),
-            "closed_comments": int(case.get("closed_comments", 0) or 0),
+            "accepted_comments": int(case.get("accepted_comments") or 0) if reviewed else 0,
+            "closed_comments": int(case.get("closed_comments") or 0) if reviewed else 0,
             "cost_usd": 0.0,
             "latency_ms": int((time.monotonic() - started) * 1000),
             "llm_calls": 0,
@@ -118,16 +128,9 @@ class ProductionEvaluationHarness(EndToEndEvaluationHarness):
         })
         if result["execution_success"]:
             findings = recording.findings
-            expected = [
-                item for item in case["expected_findings"]
-                if bool(item.get("should_comment", True))
-            ]
-            matches = one_to_one_match(
-                expected, findings, self.line_tolerance
-            )
-            for match in matches:
-                finding = findings[match.predicted_index]
-                result["exact_location_hits"] += int(match.location_distance == 0)
+            for match in result["matches"]:
+                finding = findings[match["predicted_index"]]
+                result["exact_location_hits"] += int(match["location_distance"] == 0)
                 result["evidence_hits"] += int(bool(
                     finding.evidence_refs or finding.call_chain or finding.evidence.strip()
                 ))
@@ -193,10 +196,11 @@ class ProductionEvaluationHarness(EndToEndEvaluationHarness):
     def _metrics(totals):
         values = EndToEndEvaluationHarness._metrics(totals)
         cases = totals["cases"] or 1
+        reviewed = totals["cases"] - totals["unlabeled_cases"]
         tp = totals["tp"] or 1
         commented = totals["accepted_comments"] + totals["closed_comments"]
         values.update({
-            "invalid_comments_per_pr": round(totals["invalid_comments"] / cases, 4),
+            "invalid_comments_per_pr": round(totals["invalid_comments"] / (reviewed or 1), 4),
             "exact_line_accuracy": round(totals["exact_location_hits"] / tp, 4),
             "evidence_accuracy": round(totals["evidence_hits"] / tp, 4),
             "comment_acceptance_rate": round(
@@ -234,6 +238,16 @@ DEFAULT_COMPARISON_METRICS = (
 )
 
 
+# Predictions on pending PRs still consume resources. Only annotated rows
+# belong in a quality resample, even when drawing with replacement.
+_OPERATIONAL_METRICS = {
+    "execution_success_rate", "failure_rate", "average_latency_ms_per_pr",
+    "average_llm_calls_per_pr", "average_input_tokens_per_pr",
+    "average_output_tokens_per_pr", "average_total_tokens_per_pr",
+    "average_cost_usd_per_pr",
+}
+
+
 def paired_bootstrap_comparison(
     left: dict, right: dict, iterations: int = 2000, seed: int = 20260819,
     metrics=DEFAULT_COMPARISON_METRICS,
@@ -243,11 +257,16 @@ def paired_bootstrap_comparison(
     right_cases = right["case_results"]
     if [item["id"] for item in left_cases] != [item["id"] for item in right_cases]:
         raise ValueError("paired comparison requires identical ordered case ids")
-    count = len(left_cases)
-    iterations = max(200, int(iterations)) if count else 0
+    if any(a.get("label_group") != b.get("label_group")
+           for a, b in zip(left_cases, right_cases)):
+        raise ValueError("paired comparison requires identical label groups")
+    indices = range(len(left_cases))
+    reviewed = [i for i in indices if left_cases[i].get("label_group") != "unlabeled"]
+    iterations = max(200, int(iterations))
     output = {}
     for metric_index, metric in enumerate(metrics):
-        if not count:
+        pool = indices if metric in _OPERATIONAL_METRICS else reviewed
+        if not pool:
             output[metric] = {"delta": 0.0, "ci95": [0.0, 0.0], "iterations": 0}
             continue
         rng = random.Random(int(seed) + metric_index)
@@ -255,8 +274,8 @@ def paired_bootstrap_comparison(
         for _ in range(iterations):
             left_totals = ProductionEvaluationHarness._empty_totals()
             right_totals = ProductionEvaluationHarness._empty_totals()
-            for _sample in range(count):
-                index = rng.randrange(count)
+            for _sample in pool:
+                index = rng.choice(pool)
                 ProductionEvaluationHarness._accumulate(left_totals, left_cases[index])
                 ProductionEvaluationHarness._accumulate(right_totals, right_cases[index])
             left_value = ProductionEvaluationHarness._metrics(left_totals)[metric]
@@ -306,34 +325,10 @@ class FairAblationSuite:
     def _paired_delta(
         self, left: dict, right: dict, metric: str, seed_offset: int,
     ) -> dict:
-        left_cases = left["case_results"]
-        right_cases = right["case_results"]
-        if [item["id"] for item in left_cases] != [item["id"] for item in right_cases]:
-            raise ValueError("paired comparison requires identical ordered case ids")
-        count = len(left_cases)
-        if not count:
-            return {"delta": 0.0, "ci95": [0.0, 0.0], "iterations": 0}
-        rng = random.Random(self.bootstrap_seed + seed_offset)
-        deltas = []
-        for _ in range(self.bootstrap_iterations):
-            left_totals = ProductionEvaluationHarness._empty_totals()
-            right_totals = ProductionEvaluationHarness._empty_totals()
-            for _sample in range(count):
-                index = rng.randrange(count)
-                ProductionEvaluationHarness._accumulate(left_totals, left_cases[index])
-                ProductionEvaluationHarness._accumulate(right_totals, right_cases[index])
-            left_value = ProductionEvaluationHarness._metrics(left_totals)[metric]
-            right_value = ProductionEvaluationHarness._metrics(right_totals)[metric]
-            deltas.append(float(right_value) - float(left_value))
-        deltas.sort()
-        lower = deltas[int((len(deltas) - 1) * 0.025)]
-        upper = deltas[int((len(deltas) - 1) * 0.975)]
-        point = float(right["metrics"][metric]) - float(left["metrics"][metric])
-        return {
-            "delta": round(point, 4),
-            "ci95": [round(lower, 4), round(upper, 4)],
-            "iterations": self.bootstrap_iterations,
-        }
+        return paired_bootstrap_comparison(
+            left, right, self.bootstrap_iterations, self.bootstrap_seed + seed_offset,
+            metrics=(metric,),
+        )[metric]
 
     def _comparison(self, left: dict, right: dict, seed_offset: int) -> dict:
         return paired_bootstrap_comparison(

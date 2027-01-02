@@ -9,6 +9,7 @@ from typing import Callable, Iterable, List, Optional
 
 from ..domain.diff_parser import parse_unified_diff
 from .harness import FixtureRepairer, load_jsonl, one_to_one_match
+from .labels import case_labels
 from .v2 import (
     ProductionEvaluationHarness,
     paired_bootstrap_comparison,
@@ -69,10 +70,11 @@ def prepare_controlled_experiment_cases(cases: Iterable[dict]) -> List[dict]:
         source_kind = str((original.get("source") or {}).get("kind", ""))
         if source_kind != "offline-fixture":
             raise ValueError("controlled experiment adapter accepts only offline-fixture data")
+        case_labels(original)
         item = dict(original)
         item["split"] = by_repository[str(item["repository"])]
         item["expected_findings"] = [
-            {**dict(finding), "should_comment": bool(finding.get("should_comment", True))}
+            {**dict(finding), "should_comment": finding.get("should_comment", True)}
             for finding in original["expected_findings"]
         ]
         adapted.append(item)
@@ -229,8 +231,8 @@ class AccuracyExperimentSuite:
         report = harness.run(self.controlled_reviewer(), cases, "controlled-rules")
         contract = {
             "exactly_100_cases": len(cases) == 100,
-            "forty_risk_cases": sum(bool(item["expected_findings"]) for item in cases) == 40,
-            "sixty_clean_cases": sum(not item["expected_findings"] for item in cases) == 60,
+            "forty_risk_cases": report["dataset"]["risk_cases"] == 40,
+            "sixty_clean_cases": report["dataset"]["clean_cases"] == 60,
             "repository_disjoint_validation_holdout": not (
                 {item["repository"] for item in cases if item["split"] == "validation"}
                 & {item["repository"] for item in cases if item["split"] == "holdout"}
@@ -345,10 +347,7 @@ class SkillEvolutionExperimentSuite:
             "total_tokens": 0, "cost_usd": 0.0, "duration_ms": 0,
         }
         for case in train_cases:
-            expected = [
-                item for item in case["expected_findings"]
-                if bool(item.get("should_comment", True))
-            ]
+            _, expected = case_labels(case)
             try:
                 parsed = parse_unified_diff(case["diff"])
                 findings = reviewer.review_case(case, parsed)
@@ -444,7 +443,7 @@ class SkillEvolutionExperimentSuite:
         }
 
     def _run_once(
-        self, cases: List[dict], static_artifact: dict, repeat_index: int,
+        self, cases: List[dict], static_artifact: dict, repeat_index: int, labels_ready: bool,
     ) -> dict:
         train = self._split(cases, "train")
         validation = self._split(cases, "validation")
@@ -532,6 +531,9 @@ class SkillEvolutionExperimentSuite:
         random_holdout = self._evaluate(random_artifact, holdout, "random-feedback-skill")
         evolved_holdout_gate = self._holdout_gate(static_holdout, evolved_holdout)
         random_holdout_gate = self._holdout_gate(static_holdout, random_holdout)
+        for gate in (evolved_holdout_gate, random_holdout_gate):
+            gate["labels_ready"] = labels_ready
+            gate["passed"] = gate["passed"] and labels_ready
         evolved_holdout_gate["validation_candidate_selected"] = evolved_selected_any
         evolved_holdout_gate["passed"] = bool(
             evolved_selected_any and evolved_holdout_gate["passed"]
@@ -617,7 +619,7 @@ class SkillEvolutionExperimentSuite:
             static_artifact, str(static_artifact.get("name", "")).strip().lower(),
         )
         runs = [
-            self._run_once(cases, static_artifact, repeat_index)
+            self._run_once(cases, static_artifact, repeat_index, readiness["labels_ready"])
             for repeat_index in range(self.repeats)
         ]
         production_claim_allowed = bool(

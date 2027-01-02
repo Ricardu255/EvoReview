@@ -14,6 +14,7 @@ from ..domain.finding_identity import (
 from ..domain.models import Finding, Severity
 from ..agent.reviewers import Reviewer
 from ..adapters.verifier import RepairVerifier
+from .labels import LABEL_COUNTS, case_labels, label_gates
 
 
 SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
@@ -66,8 +67,10 @@ def validate_case(case: dict, line_number: int = 0) -> None:
     parsed = parse_unified_diff(str(case["diff"]))
     if not parsed.files or not parsed.added_lines:
         raise ValueError("%s does not contain a scoreable unified diff" % prefix)
-    if not isinstance(case["expected_findings"], list):
-        raise ValueError("%s expected_findings must be an array" % prefix)
+    try:
+        case_labels(case)
+    except ValueError as exc:
+        raise ValueError("%s %s" % (prefix, exc)) from exc
     added_locations = {
         (_normalized_path(item.path), int(item.line)) for item in parsed.added_lines
     }
@@ -354,8 +357,7 @@ class EndToEndEvaluationHarness:
             "dataset": {
                 "cases": len(cases),
                 "repositories": len({case["repository"] for case in cases}),
-                "risk_cases": sum(bool(case["expected_findings"]) for case in cases),
-                "clean_cases": sum(not case["expected_findings"] for case in cases),
+                **{key: totals[key] for key in LABEL_COUNTS},
                 "source_kinds": source_kinds,
                 "sha256": dataset_fingerprint(cases),
             },
@@ -366,11 +368,9 @@ class EndToEndEvaluationHarness:
         }
 
     def _run_case(self, reviewer: Reviewer, case: dict) -> Dict[str, Any]:
-        expected = [
-            item for item in case["expected_findings"]
-            if bool(item.get("should_comment", True))
-        ]
+        group, expected = case_labels(case)
         result = {
+            "label_group": group,
             "id": case["id"],
             "repository": case["repository"],
             "pull_request": case["pull_request"],
@@ -405,19 +405,23 @@ class EndToEndEvaluationHarness:
         try:
             parsed = parse_unified_diff(case["diff"])
             findings = reviewer.review_case(case, parsed)
+            result["predicted"] = len(findings)
+            if group == "unlabeled":
+                # Keep the prediction count and operational telemetry for diagnostics.
+                result["execution_success"] = True
+                return result
             matches = one_to_one_match(expected, findings, self.line_tolerance)
             normalized_matches = one_to_one_match(
                 expected, findings, self.line_tolerance, normalized_identity,
             )
-            result["predicted"] = len(findings)
             result["tp"] = len(matches)
             result["fp"] = len(findings) - len(matches)
             result["fn"] = len(expected) - len(matches)
-            result["clean_hit"] = not expected and not findings
+            result["clean_hit"] = group == "clean" and not findings
             result["tp_normalized"] = len(normalized_matches)
             result["fp_normalized"] = len(findings) - len(normalized_matches)
             result["fn_normalized"] = len(expected) - len(normalized_matches)
-            result["clean_hit_normalized"] = not expected and not findings
+            result["clean_hit_normalized"] = result["clean_hit"]
             result["matches_normalized"] = [
                 {
                     "expected_index": match.expected_index,
@@ -479,7 +483,7 @@ class EndToEndEvaluationHarness:
     @staticmethod
     def _empty_totals() -> Dict[str, int]:
         return {
-            "cases": 0, "risk_cases": 0, "clean_cases": 0, "tp": 0, "fp": 0,
+            "cases": 0, **dict.fromkeys(LABEL_COUNTS, 0), "tp": 0, "fp": 0,
             "fn": 0, "severity_hits": 0, "high_total": 0, "high_hits": 0,
             "clean_hits": 0, "execution_successes": 0, "repair_attempted": 0,
             "static_repair_attempted": 0, "static_repair_passed": 0,
@@ -491,8 +495,9 @@ class EndToEndEvaluationHarness:
     @staticmethod
     def _accumulate(totals: Dict[str, int], result: dict) -> None:
         totals["cases"] += 1
-        totals["risk_cases"] += int(result["expected"] > 0)
-        totals["clean_cases"] += int(result["expected"] == 0)
+        # Older bootstrap inputs lack a group. Empty truth alone cannot prove clean.
+        group = result.get("label_group", "risk" if result["expected"] else "unlabeled")
+        totals[group + "_cases"] += 1
         for field in (
             "tp", "fp", "fn", "severity_hits", "high_total", "high_hits",
             "repair_attempted", "repair_passed",
@@ -561,6 +566,14 @@ class EndToEndEvaluationHarness:
         }
 
 
+def _labels_ready(report: dict) -> bool:
+    # Reports predating explicit label groups cannot establish readiness.
+    if "unlabeled_cases" not in report["metrics"]:
+        return False
+    risks = {key: values.get("risk_cases", 0) for key, values in report["by_split"].items()}
+    return all(label_gates(report["metrics"]["unlabeled_cases"], risks).values())
+
+
 def comparison_summary(
     baseline: dict, candidate: dict, minimum_f1_improvement: float = 0.02,
     minimum_execution_success: float = 0.98, minimum_safe_fix_rate: float = 0.75,
@@ -572,6 +585,9 @@ def comparison_summary(
         "e2e_security_fix_rate",
     )
     quantitative_gates = {
+        "label_readiness": {
+            "passed": _labels_ready(baseline) and _labels_ready(candidate),
+        },
         "validation_f1_improvement": {
             "passed": (
                 candidate["by_split"]["validation"]["f1"]
