@@ -18,6 +18,7 @@ if ROOT not in sys.path:
 from evoagent.adapters.llm import JsonChatClient  # noqa: E402
 from evoagent.evaluation.arms import ProductArmReviewer, SingleModelReviewer  # noqa: E402
 from evoagent.evaluation.harness import load_jsonl  # noqa: E402
+from evoagent.evaluation.labels import LABEL_COUNTS  # noqa: E402
 from evoagent.evaluation.v2 import ProductionEvaluationHarness  # noqa: E402
 
 
@@ -116,8 +117,7 @@ def main() -> None:
         "dataset": {
             "path": os.path.abspath(args.dataset),
             "cases": len(cases),
-            "risk_cases": sum(bool(case["expected_findings"]) for case in cases),
-            "clean_cases": sum(not case["expected_findings"] for case in cases),
+            **{key: totals[key] for key in LABEL_COUNTS},
         },
         "metrics": metrics,
         "case_results": results,

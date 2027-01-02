@@ -1,8 +1,8 @@
 """Import labelled public GitHub PR diffs into the Evaluation Harness JSONL format.
 
-The manifest must contain repository, pull_request, split, expected_findings and
-repair_validation. Public PR content alone is not ground truth, so unlabelled
-records are intentionally rejected.
+Each row requires repository, pull_request, split and human expected_findings.
+An empty list requires label_status="confirmed_clean". Each finding requires
+a boolean should_comment. Unreviewed rows are rejected before fetching their diff.
 """
 import argparse
 import json
@@ -18,6 +18,7 @@ if ROOT not in sys.path:
 
 from evoagent.domain.diff_parser import parse_unified_diff  # noqa: E402
 from evoagent.evaluation.harness import validate_case  # noqa: E402
+from evoagent.evaluation.labels import case_labels  # noqa: E402
 from evoagent.evaluation.v2 import validate_real_dataset  # noqa: E402
 
 
@@ -54,16 +55,14 @@ def main():
             if not raw.strip():
                 continue
             item = json.loads(raw)
-            if "expected_findings" not in item:
-                raise ValueError(
-                    "manifest line %d has no human-reviewed expected_findings"
-                    % line_number
-                )
-            if any("should_comment" not in finding for finding in item["expected_findings"]):
-                raise ValueError(
-                    "manifest line %d has a finding without human should_comment label"
-                    % line_number
-                )
+            # The importer determines provenance. A manifest cannot opt into
+            # fixture defaults by declaring a different source.
+            try:
+                group, _ = case_labels({**item, "source": {}}, require_should_comment=True)
+                if group == "unlabeled":
+                    raise ValueError("empty labels require label_status=confirmed_clean")
+            except ValueError as exc:
+                raise ValueError("manifest line %d: %s" % (line_number, exc)) from exc
             diff, _api_url = fetch_diff(
                 str(item["repository"]), int(item["pull_request"]), token
             )
@@ -86,6 +85,8 @@ def main():
                 "expected_findings": item["expected_findings"],
                 "repair_validation": item.get("repair_validation", {}),
             }
+            if "label_status" in item:
+                record["label_status"] = item["label_status"]
             validate_case(record)
             if not parsed.added_lines:
                 raise ValueError("PR %s has no added lines" % record["id"])

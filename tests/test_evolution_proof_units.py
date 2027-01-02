@@ -32,6 +32,7 @@ def dataset_case(case_id, split, line, expected_rule=None, path="app.py", cwe="C
         "source": {"kind": "public-github-pr"},
         "diff": diff_for(line, path),
         "expected_findings": expected,
+        "label_status": "labeled" if expected else "confirmed_clean",
     }
 
 

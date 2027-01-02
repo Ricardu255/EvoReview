@@ -111,6 +111,21 @@ python -m unittest discover -s tests -v
 
 本地可设置 `EVOAGENT_TEST_DATABASE_URL`、`EVOAGENT_TEST_REDIS_URL` 启用服务集成测试；PostgreSQL 测试使用独立临时 schema，Redis 测试使用唯一命名的 Stream。
 
+### PR 评测标注
+
+运行 `python scripts/run_real_pr_benchmark.py cases.jsonl` 检查数据集。每条真实 PR 都需要人工审核的 `expected_findings` 列表。每个问题的 `should_comment` 必须是 JSON 布尔值。列表非空时，可以省略 `label_status` 或写成 `"labeled"`。
+
+| 真实 PR 的标注 | 报告计数 | 模型发出评论时如何计分 |
+| --- | --- | --- |
+| 至少一个问题标为 `true` | `risk_cases` | 只匹配应评论的问题 |
+| 列表非空，全部标为 `false` | `no_comment_cases` | 属于已标注、无需评论，每条评论记一次误报 |
+| 空列表且 `"label_status": "confirmed_clean"` | `clean_cases` | 每条评论记一次误报，该 PR 的干净样本判断失败 |
+| 空列表且未指定状态，或明确写为 `"unlabeled"` | `unlabeled_cases` | 保留执行和用量记录，排除在质量评分之外 |
+
+只有人工确认干净后才能填写 `confirmed_clean`。GitHub 导入器会拒绝待标注记录。生产检出评测要求所有样本都完成标注，验证集和留出集各至少有一条应评论的风险样本。训练集可以只有负样本。默认至少 300 条真实 PR，仍要求各集合之间按仓库隔离。
+
+固定离线样本、受控生成样本和变异样本沿用预设的干净样本。独立的提示词进化回放会把空标签存为干净样本，因此会在写库前拒绝待标注和已标注但无需评论的记录。
+
 ## 模型配置
 
 DeepSeek 官方 API（按 Token 计费）：

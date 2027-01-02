@@ -16,6 +16,7 @@ from typing import Any, Dict, Iterable, List, Set
 from ..domain.diff_parser import parse_unified_diff
 from .harness import RULE_TO_CWE, dataset_fingerprint, load_jsonl, one_to_one_match
 from .evolution import DEFAULT_PROMPT, EvolutionEngine, RegressionEvaluator
+from .labels import case_labels
 from ..domain.models import Finding
 from ..agent.reviewers import LocalRuleReviewer, Reviewer
 from ..agent.review_rules import ContextRuleReviewer
@@ -146,8 +147,19 @@ def run_prompt_evolution_proof(dataset_path: str, database_path: str) -> Dict[st
     source_kinds = sorted({
         str((case.get("source") or {}).get("kind", "unknown")) for case in cases
     })
+    # The prompt store represents all empty truth as clean. Refuse categories
+    # it cannot preserve before opening the database or collecting feedback.
+    reviewed = []
+    for case in cases:
+        group, actionable = case_labels(case)
+        if group in ("unlabeled", "no_comment"):
+            raise ValueError("prompt proof cannot represent %s cases" % group)
+        reviewed.append({**case, "expected_findings": actionable})
+    for split in ("validation", "holdout"):
+        if not any(row["expected_findings"] for row in reviewed if row["split"] == split):
+            raise ValueError("prompt proof requires a risk case in %s" % split)
     store = TaskStore(database_path)
-    converted = [_evolution_case(case) for case in cases]
+    converted = [_evolution_case(case) for case in reviewed]
     for case in converted:
         store.save_evaluation_case(
             case["name"], case["split"], case["diff"], case["expected"],
@@ -161,7 +173,7 @@ def run_prompt_evolution_proof(dataset_path: str, database_path: str) -> Dict[st
     store.save_skill_version(
         "llm-review", DEFAULT_PROMPT, baseline_validation["score"], activate=True
     )
-    feedback = _collect_feedback(store, cases, DEFAULT_PROMPT)
+    feedback = _collect_feedback(store, reviewed, DEFAULT_PROMPT)
     engine = EvolutionEngine(
         store,
         reviewer_factory=PromptPolicyReviewer,

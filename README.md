@@ -111,6 +111,21 @@ Pushes to `main` and `codex/**`, plus all pull requests, run the full test suite
 
 Locally, set `EVOAGENT_TEST_DATABASE_URL` and `EVOAGENT_TEST_REDIS_URL` to enable service integration tests. PostgreSQL tests create and remove isolated test schemas; Redis tests use unique stream names.
 
+### PR evaluation labels
+
+Run `python scripts/run_real_pr_benchmark.py cases.jsonl` to check a dataset before running reviewers. Each real PR needs a human-reviewed list of `expected_findings`. Each finding must include a JSON boolean `should_comment`. Nonempty lists may specify `"label_status": "labeled"` or omit the status.
+
+| Real PR input | Report count | Effect of a prediction |
+| --- | --- | --- |
+| At least one finding with `"should_comment": true` | `risk_cases` | Match against actionable findings |
+| All findings explicitly marked `false` | `no_comment_cases` | Count as a false positive |
+| Empty list with `"label_status": "confirmed_clean"` | `clean_cases` | Count as a false positive and reduce clean accuracy |
+| Empty list with omitted status or `"label_status": "unlabeled"` | `unlabeled_cases` | Keep execution and usage for diagnostics only |
+
+Only set `confirmed_clean` after human review. The GitHub importer rejects pending rows. Production detection requires complete labels and at least one risk case in each of validation and holdout. Training can contain only negatives. The default minimum of 300 PRs, real provenance and repository isolation still apply.
+
+Offline fixtures and generated controlled or mutation corpora keep their predefined clean examples. The separate prompt evolution proof stores empty labels as clean and rejects pending and no-comment rows before writing its database.
+
 ## Model Configuration
 
 Official DeepSeek API (billed per token):
