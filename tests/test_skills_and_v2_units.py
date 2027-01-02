@@ -319,7 +319,7 @@ class BootstrapAndAblationTests(unittest.TestCase):
 
     def test_paired_bootstrap_empty_and_identical_cases(self):
         empty = paired_bootstrap_comparison(report([]), report([]), metrics=("f1",))
-        self.assertEqual({"delta": 0.0, "ci95": [0.0, 0.0], "iterations": 0},
+        self.assertEqual({"delta": None, "ci95": None, "iterations": 0},
                          empty["f1"])
 
         same = paired_bootstrap_comparison(
@@ -372,7 +372,7 @@ class BootstrapAndAblationTests(unittest.TestCase):
         self.assertEqual(0.0, same["delta"])
         self.assertEqual([0.0, 0.0], same["ci95"])
         self.assertEqual({
-            "delta": 0.0, "ci95": [0.0, 0.0], "iterations": 0,
+            "delta": None, "ci95": None, "iterations": 0,
         }, suite._paired_delta(report([]), report([]), "f1", 0))
         with self.assertRaisesRegex(ValueError, "identical ordered case ids"):
             suite._paired_delta(

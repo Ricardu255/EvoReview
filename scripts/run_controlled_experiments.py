@@ -26,7 +26,10 @@ from evoagent.evaluation.skill_evolution import SkillEvolutionEngine  # noqa: E4
 
 def render_summary(report):
     def pct(value):
-        return "%.2f%%" % (100.0 * float(value))
+        return "N/A" if value is None else "%.2f%%" % (100.0 * value)
+
+    def number(value, fmt):
+        return "N/A" if value is None else fmt % value
 
     lines = [
         "# EvoReview 100 条受控集实验结果", "",
@@ -58,20 +61,27 @@ def render_summary(report):
     ):
         metrics = report["experiment_two"]["arms"][name]["metrics"]
         lines.append(
-            "| `%s` | %s | %s | %s | %s | %s | %.4f | %.2f |" % (
+            "| `%s` | %s | %s | %s | %s | %s | %s | %s |" % (
                 name, pct(metrics["precision"]), pct(metrics["recall"]),
                 pct(metrics["f1"]), pct(metrics["high_risk_recall"]),
-                pct(metrics["clean_accuracy"]), metrics["invalid_comments_per_pr"],
-                metrics["average_llm_calls_per_pr"],
+                pct(metrics["clean_accuracy"]), number(metrics["invalid_comments_per_pr"], "%.4f"),
+                number(metrics["average_llm_calls_per_pr"], "%.2f"),
             )
         )
-    scanner_delta = report["experiment_two"]["comparisons"][
-        "scanner_vs_single"
-    ]["f1"]["delta"]
+    comparisons = report["experiment_two"]["comparisons"]
+    lines.append("")
+    for key, label in (
+        ("scanner_vs_single", "Scanner 相对单模型"),
+        ("multi_agent_vs_single_scanner", "多 Agent 相对单模型加 Scanner"),
+        ("critic_vs_no_critic", "加入 Critic"),
+        ("evolved_skill_vs_full_agentic", "使用进化后的 Skill"),
+    ):
+        if key in comparisons:
+            delta = comparisons[key]["f1"]["delta"]
+            change = "N/A" if delta is None else "%+.2f 个百分点" % (delta * 100)
+            lines.append("- %s的留出集 F1 变化为 %s" % (label, change))
     lines.extend([
-        "", "隐藏 Holdout 上，Critic、多 Agent 和 Evolved Skill 相对对应基线的 F1 差值均为 0；",
-        "Scanner 相对单规则基线的 Holdout F1 变化为 %+.2f 个百分点。"
-        % (100.0 * scanner_delta), "",
+        "",
         "## 实验三：Skill 自进化", "",
         "| 实验臂 | Precision | Recall | F1 | 高风险召回 | Clean accuracy |",
         "|---|---:|---:|---:|---:|---:|",
@@ -84,12 +94,13 @@ def render_summary(report):
             pct(metrics["f1"]), pct(metrics["high_risk_recall"]),
             pct(metrics["clean_accuracy"]),
         ))
-    learned = skill_run["rounds"][0]["evolved"]["learned_rule_ids"]
+    first_round = skill_run["rounds"][0]
+    evolved = first_round.get("evolved", first_round)
+    learned = evolved.get("learned_rule_ids", [])
     lines.extend([
-        "", "- 第 1 轮学习规则：`%s`" % "`, `".join(learned),
-        "- Validation 候选：`rejected`（没有达到 F1 最小提升）",
-        "- Holdout 激活门禁：`blocked`",
-        "- 结论：在该仓库隔离切分上，Skill 自进化没有得到准确率提升证据。", "",
+        "", "- 第 1 轮学习规则为 %s" % (", ".join(learned) or "N/A"),
+        "- 第 1 轮验证结果为 %s" % evolved["decision"],
+        "- 留出集准入结果为 %s" % skill_run["release_gate"]["evolved_skill"]["decision"], "",
     ])
     return "\n".join(lines)
 

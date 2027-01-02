@@ -10,6 +10,7 @@ from typing import Callable, Iterable, List, Optional
 from ..domain.diff_parser import parse_unified_diff
 from .harness import FixtureRepairer, load_jsonl, one_to_one_match
 from .labels import case_labels
+from .scoring import meets, metric_delta, protected_changes
 from .v2 import (
     ProductionEvaluationHarness,
     paired_bootstrap_comparison,
@@ -263,7 +264,9 @@ class AccuracyExperimentSuite:
         )
         return {
             "dataset_readiness": readiness,
-            "production_claim_allowed": bool(readiness["ready"]),
+            "production_claim_allowed": (
+                readiness["ready"] and report["metrics"]["execution_failures"] == 0
+            ),
             "repair_evaluation": "enabled" if repairer is not None else "not-configured",
             "metrics": _metric_view(report),
             "report": report,
@@ -412,34 +415,31 @@ class SkillEvolutionExperimentSuite:
             })
         return values
 
-    def _validation_gate(self, baseline: dict, candidate: dict) -> dict:
-        before, after = baseline["metrics"], candidate["metrics"]
-        improvement = after["f1"] >= (
-            before["f1"] + self.min_validation_f1_improvement
-        )
-        regressions = {
-            name: round(float(after[name]) - float(before[name]), 4)
-            for name in SKILL_PROTECTED_METRICS
-            if float(after[name]) + self.max_metric_regression < float(before[name])
-        }
-        return {
-            "passed": bool(improvement and not regressions),
-            "f1_improvement": round(after["f1"] - before["f1"], 4),
-            "minimum_f1_improvement": self.min_validation_f1_improvement,
-            "protected_metric_regressions": regressions,
-        }
-
     def _holdout_gate(self, static: dict, candidate: dict) -> dict:
         before, after = static["metrics"], candidate["metrics"]
-        regressions = {
-            name: round(float(after[name]) - float(before[name]), 4)
-            for name in SKILL_PROTECTED_METRICS
-            if float(after[name]) + self.max_metric_regression < float(before[name])
-        }
+        changes = protected_changes(
+            before, after, SKILL_PROTECTED_METRICS, self.max_metric_regression,
+        )
+        complete = all(
+            m.get("execution_success_rate") == 1 and not m.get("execution_failures")
+            for m in (before, after)
+        )
+        supported = before.get("f1") is not None and after.get("f1") is not None
+        regression = bool(changes["protected_metric_regressions"])
         return {
-            "passed": not regressions,
-            "protected_metric_regressions": regressions,
-            "catastrophic_regression": bool(regressions),
+            **changes, "passed": complete and supported and not regression,
+            "execution_success": complete, "f1_supported": supported,
+            "catastrophic_regression": regression,
+        }
+
+    def _validation_gate(self, baseline: dict, candidate: dict) -> dict:
+        gate = self._holdout_gate(baseline, candidate)
+        before, after = baseline["metrics"]["f1"], candidate["metrics"]["f1"]
+        return {
+            **gate,
+            "passed": gate["passed"] and meets(after, before, self.min_validation_f1_improvement),
+            "f1_improvement": metric_delta(after, before),
+            "minimum_f1_improvement": self.min_validation_f1_improvement,
         }
 
     def _run_once(
@@ -455,6 +455,7 @@ class SkillEvolutionExperimentSuite:
             evolved_artifact, validation, "evolved-validation-v0",
         )
         random_validation = evolved_validation
+        complete = not evolved_validation["metrics"]["execution_failures"]
         rounds = []
         rng = random.Random(self.random_seed + repeat_index)
         evolved_selected_any = False
@@ -462,6 +463,7 @@ class SkillEvolutionExperimentSuite:
 
         for round_number in range(1, self.max_rounds + 1):
             collected = self._collect_feedback(evolved_artifact, train)
+            complete = complete and not collected["errors"]
             mutation = SkillEvolutionEngine.build_candidate_artifact(
                 skill_name, evolved_artifact, collected["feedback"],
             )
@@ -481,6 +483,7 @@ class SkillEvolutionExperimentSuite:
             evolved_gate = self._validation_gate(
                 evolved_validation, candidate_validation,
             )
+            complete = complete and evolved_gate["execution_success"]
             if evolved_gate["passed"]:
                 evolved_artifact = mutation["artifact"]
                 evolved_validation = candidate_validation
@@ -499,6 +502,7 @@ class SkillEvolutionExperimentSuite:
             random_gate = self._validation_gate(
                 random_validation, random_candidate_validation,
             )
+            complete = complete and random_gate["execution_success"]
             if random_gate["passed"]:
                 random_artifact = random_mutation["artifact"]
                 random_validation = random_candidate_validation
@@ -531,9 +535,14 @@ class SkillEvolutionExperimentSuite:
         random_holdout = self._evaluate(random_artifact, holdout, "random-feedback-skill")
         evolved_holdout_gate = self._holdout_gate(static_holdout, evolved_holdout)
         random_holdout_gate = self._holdout_gate(static_holdout, random_holdout)
+        complete = (
+            complete and evolved_holdout_gate["execution_success"]
+            and random_holdout_gate["execution_success"]
+        )
         for gate in (evolved_holdout_gate, random_holdout_gate):
             gate["labels_ready"] = labels_ready
-            gate["passed"] = gate["passed"] and labels_ready
+            gate["execution_success"] = complete
+            gate["passed"] = gate["passed"] and labels_ready and complete
         evolved_holdout_gate["validation_candidate_selected"] = evolved_selected_any
         evolved_holdout_gate["passed"] = bool(
             evolved_selected_any and evolved_holdout_gate["passed"]

@@ -500,6 +500,10 @@ async function loadSkills() {
   }
 }
 
+function replayScore(value) {
+  return Number.isFinite(value) ? value.toFixed(3) : "N/A";
+}
+
 async function loadFailures() {
   const [failuresResult, statusResult, runsResult, versionsResult] = await Promise.allSettled([
     api("/api/failures"),
@@ -516,9 +520,13 @@ async function loadFailures() {
   }
   if (versionsResult.status === "fulfilled") {
     const versions = versionsResult.value.versions || [];
+    // Legacy numeric columns use zero when a replay had no score.
+    const recentScores = new Map((runsData.runs || [])
+      .filter(run => run.skill_name === "llm-review" && run.metrics?.candidate)
+      .map(run => [run.candidate_version, run.metrics.candidate.score]));
     $("#prompt-versions").textContent = versions.length
       ? versions.map((item) => (
-        `v${item.version} · score ${Number(item.score).toFixed(3)}` +
+        `v${item.version} · score ${replayScore(recentScores.has(item.version) ? recentScores.get(item.version) : item.score)}` +
         `${item.active ? " · ACTIVE" : ""} · ${item.prompt_sha256.slice(0, 12)}`
       )).join("\n")
       : "尚无 Prompt 版本。";
@@ -545,7 +553,7 @@ async function loadFailures() {
         <div class="task-row">
           <span class="task-main"><span class="task-glyph">V${escapeHtml(run.candidate_version)}</span><span class="task-copy">
             <span class="task-name">${escapeHtml(run.decision)}</span>
-            <span class="task-meta">${Number(run.candidate_score).toFixed(3)} vs ${Number(run.baseline_score).toFixed(3)}</span>
+            <span class="task-meta">${replayScore(run.metrics?.candidate ? run.metrics.candidate.score : run.candidate_score)} vs ${replayScore(run.metrics?.baseline ? run.metrics.baseline.score : run.baseline_score)}</span>
           </span></span>
         </div>`).join("")}`
     : "";

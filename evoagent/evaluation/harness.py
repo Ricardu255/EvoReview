@@ -15,6 +15,7 @@ from ..domain.models import Finding, Severity
 from ..agent.reviewers import Reviewer
 from ..adapters.verifier import RepairVerifier
 from .labels import LABEL_COUNTS, case_labels, label_gates
+from .scoring import detection, meets, metric_delta, ratio
 
 
 SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
@@ -379,7 +380,7 @@ class EndToEndEvaluationHarness:
             "predicted": 0,
             "tp": 0,
             "fp": 0,
-            "fn": len(expected),
+            "fn": 0,
             "severity_hits": 0,
             "high_total": sum(
                 str(item["severity"]).lower() in {"high", "critical"} for item in expected
@@ -396,12 +397,16 @@ class EndToEndEvaluationHarness:
             "matches": [],
             "tp_normalized": 0,
             "fp_normalized": 0,
-            "fn_normalized": len(expected),
+            "fn_normalized": 0,
             "clean_hit_normalized": False,
             "matches_normalized": [],
             "repair": [],
             "error": None,
         }
+        # Only commit a complete row to quality metrics. A repairer can still
+        # raise after matches have been computed.
+        initial = result
+        result = {**initial, "matches": [], "repair": []}
         try:
             parsed = parse_unified_diff(case["diff"])
             findings = reviewer.review_case(case, parsed)
@@ -435,7 +440,6 @@ class EndToEndEvaluationHarness:
                 }
                 for match in normalized_matches
             ]
-            result["execution_success"] = True
             matched_expected = set()
             for match in matches:
                 truth = expected[match.expected_index]
@@ -476,8 +480,13 @@ class EndToEndEvaluationHarness:
                 and result["repair_attempted"] == len(expected)
                 and result["repair_passed"] == len(expected)
             )
+            result["execution_success"] = True
         except Exception as exc:
-            result["error"] = str(exc)[:1000]
+            return {
+                **initial, "error": str(exc)[:1000], "predicted": result["predicted"],
+                "repair_attempted": result["repair_attempted"],
+                "high_total": 0,
+            }
         return result
 
     @staticmethod
@@ -485,6 +494,7 @@ class EndToEndEvaluationHarness:
         return {
             "cases": 0, **dict.fromkeys(LABEL_COUNTS, 0), "tp": 0, "fp": 0,
             "fn": 0, "severity_hits": 0, "high_total": 0, "high_hits": 0,
+            "scored_cases": 0, "scored_clean_cases": 0, "scored_risk_cases": 0,
             "clean_hits": 0, "execution_successes": 0, "repair_attempted": 0,
             "static_repair_attempted": 0, "static_repair_passed": 0,
             "behavioral_tests_run": 0, "repair_passed": 0, "e2e_successes": 0,
@@ -498,9 +508,16 @@ class EndToEndEvaluationHarness:
         # Older bootstrap inputs lack a group. Empty truth alone cannot prove clean.
         group = result.get("label_group", "risk" if result["expected"] else "unlabeled")
         totals[group + "_cases"] += 1
+        totals["execution_successes"] += int(result["execution_success"])
+        totals["repair_attempted"] += int(result["repair_attempted"])
+        if not result["execution_success"] or group == "unlabeled":
+            return
+        totals["scored_cases"] += 1
+        totals["scored_clean_cases"] += int(group == "clean")
+        totals["scored_risk_cases"] += int(group == "risk")
         for field in (
             "tp", "fp", "fn", "severity_hits", "high_total", "high_hits",
-            "repair_attempted", "repair_passed",
+            "repair_passed",
         ):
             totals[field] += int(result[field])
         totals["clean_hits"] += int(result["clean_hit"])
@@ -512,56 +529,35 @@ class EndToEndEvaluationHarness:
         totals["clean_hits_normalized"] += int(
             result.get("clean_hit_normalized", False)
         )
-        totals["execution_successes"] += int(result["execution_success"])
         totals["e2e_successes"] += int(result["e2e_success"])
 
     @staticmethod
     def _metrics(totals: Dict[str, int]) -> Dict[str, Any]:
-        def ratio(numerator: int, denominator: int, empty: float = 1.0) -> float:
-            return round(numerator / denominator, 4) if denominator else empty
-
-        precision = ratio(totals["tp"], totals["tp"] + totals["fp"], 0.0)
-        recall = ratio(totals["tp"], totals["tp"] + totals["fn"], 1.0)
-        f1 = round(
-            2 * precision * recall / (precision + recall), 4
-        ) if precision + recall else 0.0
-        precision_normalized = ratio(
-            totals["tp_normalized"],
-            totals["tp_normalized"] + totals["fp_normalized"], 0.0,
+        normalized = detection(
+            totals["tp_normalized"], totals["fp_normalized"], totals["fn_normalized"],
         )
-        recall_normalized = ratio(
-            totals["tp_normalized"],
-            totals["tp_normalized"] + totals["fn_normalized"], 1.0,
-        )
-        f1_normalized = round(
-            2 * precision_normalized * recall_normalized
-            / (precision_normalized + recall_normalized), 4
-        ) if precision_normalized + recall_normalized else 0.0
         return {
             **totals,
-            "precision": precision,
-            "recall": recall,
-            "f1": f1,
-            "precision_normalized": precision_normalized,
-            "recall_normalized": recall_normalized,
-            "f1_normalized": f1_normalized,
+            **detection(totals["tp"], totals["fp"], totals["fn"]),
+            **{key + "_normalized": value for key, value in normalized.items()},
+            "execution_failures": totals["cases"] - totals["execution_successes"],
             "severity_accuracy": ratio(totals["severity_hits"], totals["tp"]),
             "high_risk_recall": ratio(totals["high_hits"], totals["high_total"]),
-            "clean_accuracy": ratio(totals["clean_hits"], totals["clean_cases"]),
+            "clean_accuracy": ratio(totals["clean_hits"], totals["scored_clean_cases"]),
             "clean_accuracy_normalized": ratio(
-                totals["clean_hits_normalized"], totals["clean_cases"]
+                totals["clean_hits_normalized"], totals["scored_clean_cases"]
             ),
             "execution_success_rate": ratio(
-                totals["execution_successes"], totals["cases"], 0.0
+                totals["execution_successes"], totals["cases"]
             ),
             "static_repair_rate": ratio(
-                totals["static_repair_passed"], totals["static_repair_attempted"], 0.0
+                totals["static_repair_passed"], totals["static_repair_attempted"]
             ),
             "safe_fix_rate": ratio(
-                totals["repair_passed"], totals["repair_attempted"], 0.0
+                totals["repair_passed"], totals["repair_attempted"]
             ),
             "e2e_security_fix_rate": ratio(
-                totals["e2e_successes"], totals["risk_cases"], 0.0
+                totals["e2e_successes"], totals["risk_cases"]
             ),
         }
 
@@ -584,39 +580,37 @@ def comparison_summary(
         "clean_accuracy", "execution_success_rate", "safe_fix_rate",
         "e2e_security_fix_rate",
     )
+    before, after = baseline["metrics"], candidate["metrics"]
+
+    def protection(key):
+        skipped = before.get(key) is None and after.get(key) is None
+        return {
+            "skipped": skipped,
+            "passed": skipped or meets(after.get(key), before.get(key)),
+        }
+
     quantitative_gates = {
         "label_readiness": {
             "passed": _labels_ready(baseline) and _labels_ready(candidate),
         },
         "validation_f1_improvement": {
-            "passed": (
-                candidate["by_split"]["validation"]["f1"]
-                >= baseline["by_split"]["validation"]["f1"] + minimum_f1_improvement
+            "passed": meets(
+                candidate["by_split"]["validation"]["f1"],
+                baseline["by_split"]["validation"]["f1"], minimum_f1_improvement,
             ),
             "minimum_delta": minimum_f1_improvement,
         },
-        "high_risk_recall_non_regression": {
-            "passed": (
-                candidate["metrics"]["high_risk_recall"]
-                >= baseline["metrics"]["high_risk_recall"]
-            ),
-        },
-        "clean_accuracy_non_regression": {
-            "passed": (
-                candidate["metrics"]["clean_accuracy"]
-                >= baseline["metrics"]["clean_accuracy"]
-            ),
-        },
+        "high_risk_recall_non_regression": protection("high_risk_recall"),
+        "clean_accuracy_non_regression": protection("clean_accuracy"),
         "holdout_f1_non_regression": {
-            "passed": (
-                candidate["by_split"]["holdout"]["f1"]
-                >= baseline["by_split"]["holdout"]["f1"]
+            "passed": meets(
+                candidate["by_split"]["holdout"]["f1"], baseline["by_split"]["holdout"]["f1"],
             ),
         },
         "execution_success": {
             "passed": (
-                candidate["metrics"]["execution_success_rate"]
-                >= minimum_execution_success
+                before.get("execution_failures") == after.get("execution_failures") == 0
+                and meets(after["execution_success_rate"], minimum_execution_success)
             ),
             "minimum": minimum_execution_success,
         },
@@ -629,13 +623,11 @@ def comparison_summary(
             ),
         },
         "safe_fix_rate": {
-            "passed": candidate["metrics"]["safe_fix_rate"] >= minimum_safe_fix_rate,
+            "passed": meets(after["safe_fix_rate"], minimum_safe_fix_rate),
             "minimum": minimum_safe_fix_rate,
         },
         "e2e_security_fix_rate": {
-            "passed": (
-                candidate["metrics"]["e2e_security_fix_rate"] >= minimum_e2e_fix_rate
-            ),
+            "passed": meets(after["e2e_security_fix_rate"], minimum_e2e_fix_rate),
             "minimum": minimum_e2e_fix_rate,
         },
     }
@@ -655,9 +647,7 @@ def comparison_summary(
         "baseline": baseline["name"],
         "candidate": candidate["name"],
         "deltas": {
-            metric: round(
-                candidate["metrics"][metric] - baseline["metrics"][metric], 4
-            )
+            metric: metric_delta(after[metric], before[metric])
             for metric in metrics
         },
         "release_gate": {

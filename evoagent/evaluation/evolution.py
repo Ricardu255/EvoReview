@@ -8,6 +8,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from ..domain.diff_parser import parse_unified_diff
 from .harness import one_to_one_match
+from .scoring import detection, meets, protected_changes, ratio
 from ..domain.finding_identity import canonical_identity, is_valid_cwe
 from ..time_utils import utc_now
 
@@ -73,7 +74,7 @@ class RegressionEvaluator:
         true_positive = false_positive = false_negative = 0
         severity_hits = matched = clean_hits = clean_total = 0
         high_severity_hits = high_severity_total = 0
-        expected_total = predicted_total = 0
+        expected_total = predicted_total = scored_clean = scored_positive = 0
         errors = []
         case_results = []
 
@@ -93,7 +94,6 @@ class RegressionEvaluator:
                     if current is None or SEVERITY_RANK[severity] > SEVERITY_RANK[current]:
                         predicted[key] = severity
                         predicted_findings_by_key[key] = finding
-                predicted_total += len(predicted)
 
                 # Use the same canonical CWE/path/location matcher as the
                 # production accuracy harness. Legacy cases without a CWE or
@@ -130,16 +130,19 @@ class RegressionEvaluator:
 
                 fp = len(predicted_findings) - len(matched_predicted)
                 fn = len(expected_items) - tp
+                case_high_total = sum(
+                    SEVERITY_RANK[str(item.get("min_severity", item.get("severity", "low"))).lower()]
+                    >= SEVERITY_RANK["high"]
+                    for item in expected_items
+                )
+                predicted_total += len(predicted)
+                scored_clean += int(not expected_items)
+                scored_positive += int(bool(expected_items))
                 true_positive += tp
                 false_positive += fp
                 false_negative += fn
                 matched += tp
                 severity_hits += severity_ok
-                case_high_total = sum(
-                    SEVERITY_RANK[str(item.get("min_severity", "low")).lower()]
-                    >= SEVERITY_RANK["high"]
-                    for item in expected_items
-                )
                 high_severity_total += case_high_total
                 high_severity_hits += high_hits
                 if not expected_items:
@@ -149,68 +152,66 @@ class RegressionEvaluator:
                     "findings": len(predicted), "severity_hits": severity_ok, "error": None,
                 })
             except Exception as exc:
-                # A failed replay is a missed positive (or a failed clean case), not a
-                # successful empty prediction. This keeps partial outages from inflating scores.
-                false_negative += len(expected_items)
-                high_severity_total += sum(
-                    SEVERITY_RANK.get(str(item.get("min_severity", "low")).lower(), 0)
-                    >= SEVERITY_RANK["high"]
-                    for item in expected_items
-                )
+                # The exception is an execution failure, with no quality observation.
                 errors.append({"name": case["name"], "error": str(exc)[:500]})
                 case_results.append({
                     "id": case.get("id"), "name": case["name"], "tp": 0, "fp": 0,
-                    "fn": len(expected_items), "findings": 0, "severity_hits": 0,
+                    "fn": 0, "findings": 0, "severity_hits": 0,
                     "error": str(exc)[:500],
                 })
 
-        precision = (
-            true_positive / (true_positive + false_positive)
-            if true_positive + false_positive else (1.0 if true_positive + false_negative == 0 else 0.0)
-        )
-        recall = (
-            true_positive / (true_positive + false_negative)
-            if true_positive + false_negative else 1.0
-        )
-        f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
-        severity_accuracy = severity_hits / matched if matched else (1.0 if not false_negative else 0.0)
-        clean_accuracy = clean_hits / clean_total if clean_total else 1.0
-        high_severity_recall = (
-            high_severity_hits / high_severity_total if high_severity_total else 1.0
-        )
+        quality = detection(true_positive, false_positive, false_negative)
+        severity_accuracy = ratio(severity_hits, matched)
+        clean_accuracy = ratio(clean_hits, scored_clean)
         successful_cases = len(cases) - len(errors)
-        success_rate = successful_cases / len(cases) if cases else 0.0
         components = []
-        if expected_total:
-            components.extend(((f1, 0.65), (severity_accuracy, 0.15)))
-        if clean_total:
+        if scored_positive:
+            components.append((quality["f1"], 0.65))
+            if severity_accuracy is not None:
+                components.append((severity_accuracy, 0.15))
+        if scored_clean:
             components.append((clean_accuracy, 0.20))
         score = (
             sum(value * weight for value, weight in components)
             / sum(weight for _, weight in components)
-            if components else 0.0
+            if components else None
         )
-        score *= success_rate
         return {
             "schema_version": 2,
             "reviewer": reviewer_name,
-            "score": round(score, 4),
-            "precision": round(precision, 4),
-            "recall": round(recall, 4),
-            "f1": round(f1, 4),
-            "severity_accuracy": round(severity_accuracy, 4),
-            "high_severity_recall": round(high_severity_recall, 4),
-            "clean_accuracy": round(clean_accuracy, 4),
+            "score": round(score, 4) if score is not None else None,
+            **quality,
+            "severity_accuracy": severity_accuracy,
+            "high_severity_recall": ratio(high_severity_hits, high_severity_total),
+            "clean_accuracy": clean_accuracy,
+            "scored_clean_cases": scored_clean,
+            "scored_risk_cases": scored_positive,
+            "execution_failures": len(errors),
             "cases": len(cases),
             "positive_cases": sum(bool(case.get("expected")) for case in cases),
             "clean_cases": clean_total,
             "expected_findings": expected_total,
             "predicted_findings": predicted_total,
             "successful_cases": successful_cases,
-            "success_rate": round(success_rate, 4),
+            "success_rate": ratio(successful_cases, len(cases)),
             "errors": errors,
             "case_results": case_results,
         }
+
+
+def replay_protection(candidate: dict, baseline: dict, tolerance: float) -> dict:
+    """Compare supported replay metrics and reject incomplete executions."""
+    protected = ["score", "precision", "recall", "high_severity_recall", "success_rate"]
+    if baseline.get("positive_cases", 0):
+        protected.append("severity_accuracy")
+    if baseline.get("clean_cases", 0):
+        protected.append("clean_accuracy")
+    changes = protected_changes(baseline, candidate, protected, tolerance)
+    complete = all(
+        m.get("success_rate") == 1 and not m.get("execution_failures")
+        and m.get("score") is not None for m in (baseline, candidate)
+    )
+    return {**changes, "passed": complete and not changes["protected_metric_regressions"]}
 
 
 class EvolutionEngine:
@@ -419,9 +420,14 @@ class EvolutionEngine:
                 baseline_metrics["errors"] or candidate_metrics["errors"]
                 or baseline_holdout["errors"] or candidate_holdout["errors"]
             )
-            improved = candidate_metrics["score"] >= baseline_metrics["score"] + self.min_improvement
-            validation_safe = self._non_regressing(candidate_metrics, baseline_metrics)
-            holdout_safe = self._non_regressing(candidate_holdout, baseline_holdout)
+            improved = meets(candidate_metrics["score"], baseline_metrics["score"], self.min_improvement)
+            validation = replay_protection(candidate_metrics, baseline_metrics, self.max_metric_regression)
+            holdout = replay_protection(candidate_holdout, baseline_holdout, self.max_metric_regression)
+            validation_safe = validation["passed"]
+            holdout_safe = holdout["passed"] or (not holdout_cases and self.min_holdout_cases == 0)
+            gates["skipped_metrics"] = {
+                "validation": validation["skipped_metrics"], "holdout": holdout["skipped_metrics"],
+            }
             gates.update({
                 "evaluation_success": no_errors,
                 "validation_improvement": improved,
@@ -449,7 +455,8 @@ class EvolutionEngine:
                 reason = "; ".join(reasons)
 
         version = self.store.save_skill_version(
-            skill_name, prompt.strip(), candidate_metrics["score"], decision == "activated", self.tenant_id
+            skill_name, prompt.strip(), candidate_metrics["score"] or 0.0,
+            decision == "activated", self.tenant_id
         )
         run = {
             "id": str(uuid.uuid4()),
@@ -458,8 +465,9 @@ class EvolutionEngine:
             "candidate_version": version["version"],
             "baseline_version": active["version"] if active else None,
             "decision": decision,
-            "candidate_score": candidate_metrics["score"],
-            "baseline_score": baseline_metrics["score"],
+            # Legacy score columns are NOT NULL. The metrics JSON retains missing values.
+            "candidate_score": candidate_metrics["score"] or 0.0,
+            "baseline_score": baseline_metrics["score"] or 0.0,
             "metrics": {
                 "candidate": candidate_metrics,
                 "baseline": baseline_metrics,
@@ -612,24 +620,15 @@ class EvolutionEngine:
         return {
             "schema_version": 2,
             "reviewer": "",
-            "score": 0.0, "precision": 0.0, "recall": 0.0, "f1": 0.0,
-            "severity_accuracy": 0.0, "high_severity_recall": 0.0, "clean_accuracy": 0.0,
+            "score": None, "precision": None, "recall": None, "f1": None,
+            "severity_accuracy": None, "high_severity_recall": None, "clean_accuracy": None,
             "cases": case_count, "positive_cases": 0, "clean_cases": 0,
-            "expected_findings": 0, "predicted_findings": 0,
-            "successful_cases": 0, "success_rate": 0.0, "errors": [], "case_results": [],
+            "expected_findings": 0, "predicted_findings": 0, "execution_failures": 0,
+            "successful_cases": 0, "success_rate": None, "errors": [], "case_results": [],
         }
 
     def _non_regressing(self, candidate: Dict[str, Any], baseline: Dict[str, Any]) -> bool:
-        protected = ["score", "precision", "recall", "high_severity_recall"]
-        if baseline.get("positive_cases", 0):
-            protected.append("severity_accuracy")
-        if baseline.get("clean_cases", 0):
-            protected.append("clean_accuracy")
-        return all(
-            float(candidate.get(metric, 0.0)) + self.max_metric_regression
-            >= float(baseline.get(metric, 0.0))
-            for metric in protected
-        )
+        return replay_protection(candidate, baseline, self.max_metric_regression)["passed"]
 
     @staticmethod
     def _redact_holdout_metrics(metrics: Dict[str, Any]) -> Dict[str, Any]:

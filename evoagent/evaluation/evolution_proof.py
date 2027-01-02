@@ -17,6 +17,7 @@ from ..domain.diff_parser import parse_unified_diff
 from .harness import RULE_TO_CWE, dataset_fingerprint, load_jsonl, one_to_one_match
 from .evolution import DEFAULT_PROMPT, EvolutionEngine, RegressionEvaluator
 from .labels import case_labels
+from .scoring import metric_delta
 from ..domain.models import Finding
 from ..agent.reviewers import LocalRuleReviewer, Reviewer
 from ..agent.review_rules import ContextRuleReviewer
@@ -136,7 +137,7 @@ def _metric_delta(candidate: dict, baseline: dict) -> dict:
         "high_severity_recall", "clean_accuracy", "success_rate",
     )
     return {
-        name: round(float(candidate[name]) - float(baseline[name]), 4)
+        name: metric_delta(candidate[name], baseline[name])
         for name in names
     }
 
@@ -171,9 +172,12 @@ def run_prompt_evolution_proof(dataset_path: str, database_path: str) -> Dict[st
         store.list_evaluation_cases("validation", True, len(cases)),
     )
     store.save_skill_version(
-        "llm-review", DEFAULT_PROMPT, baseline_validation["score"], activate=True
+        "llm-review", DEFAULT_PROMPT, baseline_validation["score"] or 0.0, activate=True
     )
-    feedback = _collect_feedback(store, reviewed, DEFAULT_PROMPT)
+    feedback = (
+        [] if baseline_validation["execution_failures"]
+        else _collect_feedback(store, reviewed, DEFAULT_PROMPT)
+    )
     engine = EvolutionEngine(
         store,
         reviewer_factory=PromptPolicyReviewer,
@@ -189,7 +193,11 @@ def run_prompt_evolution_proof(dataset_path: str, database_path: str) -> Dict[st
     result = engine.auto_propose("llm-review")
     active = store.get_active_skill_version("llm-review")
     versions = list(reversed(store.list_skill_versions("llm-review")))
-    runs = store.list_evolution_runs()
+    # A deferred proposal may have no persisted run or candidate at all.
+    fingerprints = {
+        split: engine._dataset_fingerprint(store.list_evaluation_cases(split, True, len(cases)))
+        for split in ("validation", "holdout")
+    }
     candidate_prompt = active["prompt"] if active else DEFAULT_PROMPT
 
     all_cases = store.list_evaluation_cases(None, True, len(cases))
@@ -197,15 +205,17 @@ def run_prompt_evolution_proof(dataset_path: str, database_path: str) -> Dict[st
     baseline_all = evaluator.run(DEFAULT_PROMPT, all_cases)
     candidate_all = evaluator.run(candidate_prompt, all_cases)
     provenance_passed = source_kinds == ["public-github-pr"]
-    quantitative_passed = result.get("decision") == "activated"
+    quantitative_passed = result.get("decision") == "activated" and not any(
+        row["execution_failures"] for row in (baseline_validation, baseline_all, candidate_all)
+    )
     return {
         "schema_version": 1,
         "generated_at": utc_now(),
         "claim_scope": {
             "level": "controlled-offline-behavioral-evolution",
             "proves": (
-                "Feedback automatically produced a new prompt version; the same reviewer "
-                "changed behavior and passed validation improvement plus holdout non-regression."
+                "Feedback produced a prompt version that passed validation and holdout checks."
+                if quantitative_passed else "This replay did not establish an improvement."
             ),
             "does_not_prove": (
                 "External LLM weight improvement or production performance on real GitHub PRs."
@@ -219,12 +229,8 @@ def run_prompt_evolution_proof(dataset_path: str, database_path: str) -> Dict[st
             "repositories": len({case["repository"] for case in cases}),
             "source_kinds": source_kinds,
             "sha256": dataset_fingerprint(cases),
-            "validation_sha256": result["gates"] and runs[0]["metrics"]["reproducibility"][
-                "validation_dataset_sha256"
-            ],
-            "holdout_sha256": result["gates"] and runs[0]["metrics"]["reproducibility"][
-                "holdout_dataset_sha256"
-            ],
+            "validation_sha256": fingerprints["validation"],
+            "holdout_sha256": fingerprints["holdout"],
         },
         "feedback": {
             "missed_findings": len(feedback),
@@ -274,13 +280,14 @@ def run_prompt_evolution_proof(dataset_path: str, database_path: str) -> Dict[st
 
 
 def render_markdown(report: Dict[str, Any]) -> str:
-    def pct(value: float) -> str:
-        return "%.2f%%" % (100.0 * float(value))
+    def pct(value):
+        return "N/A" if value is None else "%.2f%%" % (100.0 * value)
 
     def row(label: str, key: str, block: dict) -> str:
-        return "| %s | %s | %s | %+.2f pp |" % (
+        delta = block["delta"][key]
+        return "| %s | %s | %s | %s |" % (
             label, pct(block["baseline"][key]), pct(block["candidate"][key]),
-            100.0 * block["delta"][key],
+            "N/A" if delta is None else "%+.2f pp" % (100.0 * delta),
         )
 
     lines = [

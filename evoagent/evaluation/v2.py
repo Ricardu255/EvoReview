@@ -22,6 +22,7 @@ from .arms import (  # noqa: F401 - re-exported for compatibility
 )
 from .harness import EndToEndEvaluationHarness, dataset_fingerprint
 from .labels import LABEL_COUNTS, case_labels, label_gates
+from .scoring import meets, metric_delta, ratio
 from ..adapters.llm import JsonChatClient
 
 
@@ -107,7 +108,7 @@ class ProductionEvaluationHarness(EndToEndEvaluationHarness):
         recording = RecordingReviewer(reviewer)
         started = time.monotonic()
         result = super()._run_case(recording, case)
-        reviewed = result["label_group"] != "unlabeled"
+        reviewed = result["execution_success"] and result["label_group"] != "unlabeled"
         result.update({
             "invalid_comments": result["fp"],
             "exact_location_hits": 0,
@@ -195,36 +196,29 @@ class ProductionEvaluationHarness(EndToEndEvaluationHarness):
     @staticmethod
     def _metrics(totals):
         values = EndToEndEvaluationHarness._metrics(totals)
-        cases = totals["cases"] or 1
-        reviewed = totals["cases"] - totals["unlabeled_cases"]
-        tp = totals["tp"] or 1
-        commented = totals["accepted_comments"] + totals["closed_comments"]
+        cases = totals["cases"]
+        tp = totals["tp"]
         values.update({
-            "invalid_comments_per_pr": round(totals["invalid_comments"] / (reviewed or 1), 4),
-            "exact_line_accuracy": round(totals["exact_location_hits"] / tp, 4),
-            "evidence_accuracy": round(totals["evidence_hits"] / tp, 4),
-            "comment_acceptance_rate": round(
-                totals["accepted_comments"] / commented, 4
-            ) if commented else None,
-            "average_cost_usd_per_pr": round(
-                totals["cost_microusd"] / 1_000_000 / cases, 8
+            "invalid_comments_per_pr": ratio(totals["invalid_comments"], totals["scored_cases"]),
+            "exact_line_accuracy": ratio(totals["exact_location_hits"], tp),
+            "evidence_accuracy": ratio(totals["evidence_hits"], tp),
+            "comment_acceptance_rate": ratio(
+                totals["accepted_comments"], totals["accepted_comments"] + totals["closed_comments"],
             ),
-            "average_latency_ms_per_pr": round(totals["latency_ms"] / cases, 2),
-            "average_llm_calls_per_pr": round(totals["llm_calls"] / cases, 4),
-            "average_input_tokens_per_pr": round(totals["input_tokens"] / cases, 2),
-            "average_output_tokens_per_pr": round(totals["output_tokens"] / cases, 2),
-            "average_total_tokens_per_pr": round(totals["total_tokens"] / cases, 2),
-            "failure_rate": round(
-                1 - totals["execution_successes"] / cases, 4
+            "average_cost_usd_per_pr": ratio(totals["cost_microusd"] / 1_000_000, cases, 8),
+            "average_latency_ms_per_pr": ratio(totals["latency_ms"], cases, 2),
+            "average_llm_calls_per_pr": ratio(totals["llm_calls"], cases),
+            "average_input_tokens_per_pr": ratio(totals["input_tokens"], cases, 2),
+            "average_output_tokens_per_pr": ratio(totals["output_tokens"], cases, 2),
+            "average_total_tokens_per_pr": ratio(totals["total_tokens"], cases, 2),
+            "failure_rate": ratio(values["execution_failures"], cases),
+            "critic_acceptance_rate": ratio(
+                totals["critic_accepted"], totals["critic_accepted"] + totals["critic_rejected"],
             ),
-            "critic_acceptance_rate": round(
-                totals["critic_accepted"]
-                / (totals["critic_accepted"] + totals["critic_rejected"]), 4
-            ) if totals["critic_accepted"] + totals["critic_rejected"] else None,
-            "critic_accepted_per_pr": round(totals["critic_accepted"] / cases, 4),
-            "critic_rejected_per_pr": round(totals["critic_rejected"] / cases, 4),
-            "revision_requests_per_pr": round(totals["revision_requests"] / cases, 4),
-            "revision_results_per_pr": round(totals["revision_results"] / cases, 4),
+            "critic_accepted_per_pr": ratio(totals["critic_accepted"], cases),
+            "critic_rejected_per_pr": ratio(totals["critic_rejected"], cases),
+            "revision_requests_per_pr": ratio(totals["revision_requests"], cases),
+            "revision_results_per_pr": ratio(totals["revision_results"], cases),
         })
         return values
 
@@ -261,35 +255,44 @@ def paired_bootstrap_comparison(
            for a, b in zip(left_cases, right_cases)):
         raise ValueError("paired comparison requires identical label groups")
     indices = range(len(left_cases))
-    reviewed = [i for i in indices if left_cases[i].get("label_group") != "unlabeled"]
+    reviewed = [
+        i for i in indices if left_cases[i].get("label_group") != "unlabeled"
+        and left_cases[i]["execution_success"] and right_cases[i]["execution_success"]
+    ]
+
+    def measure(rows, sample):
+        totals = ProductionEvaluationHarness._empty_totals()
+        for i in sample:
+            ProductionEvaluationHarness._accumulate(totals, rows[i])
+        return ProductionEvaluationHarness._metrics(totals)
+
+    # Use the very same paired population for the point estimate and interval.
+    left_point, right_point = measure(left_cases, reviewed), measure(right_cases, reviewed)
     iterations = max(200, int(iterations))
     output = {}
     for metric_index, metric in enumerate(metrics):
         pool = indices if metric in _OPERATIONAL_METRICS else reviewed
-        if not pool:
-            output[metric] = {"delta": 0.0, "ci95": [0.0, 0.0], "iterations": 0}
+        if metric in _OPERATIONAL_METRICS:
+            point = metric_delta(right["metrics"][metric], left["metrics"][metric])
+        else:
+            point = metric_delta(right_point[metric], left_point[metric])
+        if not pool or point is None:
+            output[metric] = {"delta": None, "ci95": None, "iterations": 0}
             continue
         rng = random.Random(int(seed) + metric_index)
         deltas = []
         for _ in range(iterations):
-            left_totals = ProductionEvaluationHarness._empty_totals()
-            right_totals = ProductionEvaluationHarness._empty_totals()
-            for _sample in pool:
-                index = rng.choice(pool)
-                ProductionEvaluationHarness._accumulate(left_totals, left_cases[index])
-                ProductionEvaluationHarness._accumulate(right_totals, right_cases[index])
-            left_value = ProductionEvaluationHarness._metrics(left_totals)[metric]
-            right_value = ProductionEvaluationHarness._metrics(right_totals)[metric]
-            deltas.append(float(right_value) - float(left_value))
+            sample = [rng.choice(pool) for _ in pool]
+            delta = metric_delta(
+                measure(right_cases, sample)[metric], measure(left_cases, sample)[metric],
+            )
+            if delta is not None:
+                deltas.append(delta)
         deltas.sort()
-        lower = deltas[int((len(deltas) - 1) * 0.025)]
-        upper = deltas[int((len(deltas) - 1) * 0.975)]
-        point = float(right["metrics"][metric]) - float(left["metrics"][metric])
-        output[metric] = {
-            "delta": round(point, 4),
-            "ci95": [round(lower, 4), round(upper, 4)],
-            "iterations": iterations,
-        }
+        interval = None
+        if deltas:
+            interval = [deltas[int((len(deltas) - 1) * p)] for p in (0.025, 0.975)]
+        output[metric] = {"delta": point, "ci95": interval, "iterations": len(deltas)}
     return output
 
 
@@ -382,17 +385,20 @@ class FairAblationSuite:
             no_critic_holdout, full_holdout, 200,
         )
         no_critic = no_critic_holdout["metrics"]
-        critic_false_positive_non_regression = (
-            candidate["invalid_comments_per_pr"]
-            <= no_critic["invalid_comments_per_pr"]
+        critic_false_positive_non_regression = meets(
+            no_critic["invalid_comments_per_pr"], candidate["invalid_comments_per_pr"],
         )
-        critic_recall_non_regression = candidate["recall"] >= no_critic["recall"] - 0.01
-        critic_statistically_positive = (
-            critic_comparison["f1"]["ci95"][0] > 0
-            or (
-                critic_comparison["precision"]["ci95"][0] > 0
-                and critic_recall_non_regression
-            )
+        critic_recall_non_regression = meets(candidate["recall"], no_critic["recall"], -0.01)
+        f1_ci = critic_comparison["f1"]["ci95"]
+        precision_ci = critic_comparison["precision"]["ci95"]
+        critic_statistically_positive = bool(
+            (f1_ci and f1_ci[0] > 0)
+            or (precision_ci and precision_ci[0] > 0 and critic_recall_non_regression)
+        )
+        complete = all(not arm["metrics"]["execution_failures"] for arm in arms.values())
+        passed = (
+            readiness["ready"] and complete and critic_statistically_positive
+            and critic_false_positive_non_regression and critic_recall_non_regression
         )
         comparisons = {
             "scope": "hidden-holdout",
@@ -422,22 +428,13 @@ class FairAblationSuite:
             "omitted_arms": [name for name in EXPERIMENT_ARMS if name not in arms],
             "comparisons": comparisons,
             "critic_gate": {
-                "passed": bool(
-                    readiness["ready"] and critic_statistically_positive
-                    and critic_false_positive_non_regression
-                    and critic_recall_non_regression
-                ),
+                "passed": passed,
+                "execution_success": complete,
                 "statistically_positive": critic_statistically_positive,
                 "false_positive_non_regression": critic_false_positive_non_regression,
                 "recall_non_regression_with_1pp_tolerance": critic_recall_non_regression,
                 "production_dataset_ready": readiness["ready"],
-                "decision": (
-                    "keep-critic" if (
-                        readiness["ready"] and critic_statistically_positive
-                        and critic_false_positive_non_regression
-                        and critic_recall_non_regression
-                    ) else "critic-not-proven"
-                ),
+                "decision": "keep-critic" if passed else "critic-not-proven",
             },
             "claim_scope": (
                 "Evidence applies to this labelled holdout and model version; "
